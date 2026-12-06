@@ -39,6 +39,26 @@ fn runtime_reports(api: &Api, server_id: u64) -> Vec<Value> {
         .collect()
 }
 
+/// Starts a create or restore, which the daemon accepts at once and runs in
+/// the background, and waits for the status it reports to the panel.
+async fn run_backup(api: &Api, server_id: u64, action: &str, uuid: &str) -> Value {
+    let before = runtime_reports(api, server_id).len();
+    let accepted = backup(api, server_id, action, uuid).await;
+    assert_eq!(accepted, (HttpStatus::ACCEPTED, json!({"ok": true})));
+    wait_for_report(api, server_id, before + 1).await
+}
+
+async fn wait_for_report(api: &Api, server_id: u64, count: usize) -> Value {
+    for _ in 0..600 {
+        let reports = runtime_reports(api, server_id);
+        if reports.len() >= count {
+            return reports[count - 1].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the backup never reported its status");
+}
+
 fn download_path(server_id: u64, uuid: &str) -> String {
     format!("/api/daemon/servers/{server_id}/backups/{uuid}/download")
 }
@@ -52,8 +72,7 @@ async fn backups_round_trip_through_create_download_restore_and_delete() {
     std::fs::write(volume.join("world/level.dat"), "level").unwrap();
     std::fs::write(volume.join("server.properties"), "motd=hi").unwrap();
 
-    let created = backup(&api, server.id, "create", uuid).await;
-    assert_eq!(created, (HttpStatus::OK, json!({"ok": true})));
+    run_backup(&api, server.id, "create", uuid).await;
     let archive = backup_file(server.id, uuid);
     let size = std::fs::metadata(&archive).unwrap().len();
     assert!(size > 0);
@@ -102,8 +121,7 @@ async fn backups_round_trip_through_create_download_restore_and_delete() {
     std::fs::write(volume.join("intruder.txt"), "x").unwrap();
     std::fs::remove_dir_all(volume.join("world")).unwrap();
 
-    let restored = backup(&api, server.id, "restore", uuid).await;
-    assert_eq!(restored, (HttpStatus::OK, json!({"ok": true})));
+    run_backup(&api, server.id, "restore", uuid).await;
     assert_eq!(
         std::fs::read_to_string(volume.join("server.properties")).unwrap(),
         "motd=hi"
@@ -217,13 +235,19 @@ async fn backups_of_a_missing_volume_fail_and_are_reported() {
     std::fs::remove_dir_all(&volume).unwrap();
     let uuid = "6f1c1f0e-0000-4000-8000-000000000203";
 
-    let result = backup(&api, server.id, "create", uuid).await;
+    let report = run_backup(&api, server.id, "create", uuid).await;
 
-    assert_message(
-        &result,
-        HttpStatus::INTERNAL_SERVER_ERROR,
-        "Backup creation failed: ",
+    assert!(
+        report["backup_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Backup creation failed: ")
     );
+    assert!(console_contains(
+        &api.registry,
+        server.id,
+        "Backup creation failed: "
+    ));
     let reports = runtime_reports(&api, server.id);
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["backup_status"], "failed");
@@ -241,13 +265,8 @@ async fn corrupt_backups_fail_to_restore_without_touching_the_volume() {
     std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
     std::fs::write(&archive, "this is not gzip").unwrap();
 
-    let result = backup(&api, server.id, "restore", uuid).await;
+    run_backup(&api, server.id, "restore", uuid).await;
 
-    assert_message(
-        &result,
-        HttpStatus::INTERNAL_SERVER_ERROR,
-        "Restore failed: ",
-    );
     assert_eq!(
         std::fs::read_to_string(volume.join("keep.txt")).unwrap(),
         "keep"
@@ -271,20 +290,12 @@ async fn backups_larger_than_the_disk_limit_are_not_restored() {
     let (server, volume) = api.add(server);
     std::fs::write(volume.join("big.bin"), vec![0_u8; 2 * 1024 * 1024]).unwrap();
     let uuid = "6f1c1f0e-0000-4000-8000-000000000205";
-    assert_eq!(
-        backup(&api, server.id, "create", uuid).await.0,
-        HttpStatus::OK
-    );
+    run_backup(&api, server.id, "create", uuid).await;
     std::fs::remove_file(volume.join("big.bin")).unwrap();
     std::fs::write(volume.join("small.txt"), "small").unwrap();
 
-    let result = backup(&api, server.id, "restore", uuid).await;
+    run_backup(&api, server.id, "restore", uuid).await;
 
-    assert_message(
-        &result,
-        HttpStatus::UNPROCESSABLE_ENTITY,
-        "Backup cannot be restored: Backup exceeds the server disk limit (1.0 MB).",
-    );
     assert!(!volume.join("big.bin").exists());
     assert!(volume.join("small.txt").exists());
     let reports = runtime_reports(&api, server.id);
@@ -302,8 +313,8 @@ async fn legacy_unscoped_backups_are_still_found() {
     std::fs::write(volume.join("legacy.txt"), "legacy").unwrap();
     let uuid = "6f1c1f0e-0000-4000-8000-000000000206";
     assert_eq!(
-        backup(&api, server.id, "create", uuid).await.0,
-        HttpStatus::OK
+        run_backup(&api, server.id, "create", uuid).await["backup_status"],
+        "completed"
     );
     let legacy = support::root().join(BACKUPS).join(format!("{uuid}.tar.gz"));
     std::fs::rename(backup_file(server.id, uuid), &legacy).unwrap();
@@ -320,8 +331,8 @@ async fn legacy_unscoped_backups_are_still_found() {
     assert_eq!(download.status(), HttpStatus::OK);
 
     assert_eq!(
-        backup(&api, server.id, "restore", uuid).await.0,
-        HttpStatus::OK
+        run_backup(&api, server.id, "restore", uuid).await["backup_status"],
+        "completed"
     );
     assert_eq!(
         std::fs::read_to_string(volume.join("legacy.txt")).unwrap(),
@@ -333,6 +344,44 @@ async fn legacy_unscoped_backups_are_still_found() {
         HttpStatus::OK
     );
     assert!(!legacy.exists());
+}
+
+#[tokio::test]
+async fn backups_wait_for_a_free_slot_on_the_node() {
+    let api = Api::start().await;
+    let (server, volume) = api.add_server(100_207);
+    std::fs::write(volume.join("data.txt"), "data").unwrap();
+    let uuid = "6f1c1f0e-0000-4000-8000-000000000207";
+
+    // Every slot is taken, as by other servers' backups.
+    let busy = BACKUP_SLOTS
+        .acquire_many(BACKUP_CONCURRENCY as u32)
+        .await
+        .unwrap();
+    let accepted = backup(&api, server.id, "create", uuid).await;
+    assert_eq!(accepted, (HttpStatus::ACCEPTED, json!({"ok": true})));
+    for _ in 0..200 {
+        if console_contains(
+            &api.registry,
+            server.id,
+            "Backup 'nightly' is queued behind other backups on this node.",
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(console_contains(
+        &api.registry,
+        server.id,
+        "Backup 'nightly' is queued behind other backups on this node."
+    ));
+    assert!(!backup_file(server.id, uuid).exists());
+    assert!(runtime_reports(&api, server.id).is_empty());
+
+    drop(busy);
+    let report = wait_for_report(&api, server.id, 1).await;
+    assert_eq!(report["backup_status"], "completed");
+    assert!(backup_file(server.id, uuid).exists());
 }
 
 #[tokio::test]
