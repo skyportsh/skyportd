@@ -4,22 +4,22 @@ mod app;
 mod bounded_lines;
 mod config;
 mod config_parsers;
+mod configuration;
+mod denylist;
 mod docker;
 mod firewall;
 mod http;
-mod configuration;
 mod logging;
+mod quota;
 mod server_lifecycle;
 mod server_registry;
 mod service;
 mod sftp;
-mod volume_fs;
-mod denylist;
-mod quota;
-mod workflow;
 mod shutdown;
 #[cfg(test)]
 mod test_support;
+mod volume_fs;
+mod workflow;
 
 use anyhow::Result;
 
@@ -39,7 +39,11 @@ async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         return Ok(());
     }
 
-    rustls::crypto::ring::default_provider()
+    // Newer rustls releases deprecate the ring provider (no post-quantum key exchange). It stays
+    // until the aws-lc-rs provider builds for every release target, riscv64 included.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
 

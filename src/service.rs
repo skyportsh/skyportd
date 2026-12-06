@@ -244,11 +244,12 @@ impl HeartbeatService {
                 continue;
             }
 
-            info!(server_id, "server exists on panel but not locally, fetching");
-
-            let url = format!(
-                "{base_url}/api/daemon/servers/{server_id}/sync"
+            info!(
+                server_id,
+                "server exists on panel but not locally, fetching"
             );
+
+            let url = format!("{base_url}/api/daemon/servers/{server_id}/sync");
 
             let protocol_version = PROTOCOL_VERSION.to_string();
             let result = client
@@ -266,9 +267,11 @@ impl HeartbeatService {
             match result {
                 Ok(response) if response.status().is_success() => {
                     let stored = match response.json::<serde_json::Value>().await {
-                        Ok(payload) => {
-                            crate::api::adopt_server_from_panel(&self.server_registry, node_id, payload)
-                        }
+                        Ok(payload) => crate::api::adopt_server_from_panel(
+                            &self.server_registry,
+                            node_id,
+                            payload,
+                        ),
                         Err(error) => Err(error.into()),
                     };
                     match stored {
@@ -518,6 +521,9 @@ mod tests {
         assert_eq!(telemetry.containers_total, Some(7));
     }
 
+    /// The authorization header and body of the last heartbeat the fake panel received.
+    type CapturedHeartbeat = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+
     #[tokio::test]
     async fn send_heartbeat_includes_system_telemetry_without_breaking_contract() {
         let captured: Arc<Mutex<Option<(String, serde_json::Value)>>> = Arc::new(Mutex::new(None));
@@ -527,7 +533,7 @@ mod tests {
             .route(
                 "/api/daemon/heartbeat",
                 post(
-                    |State(state): State<Arc<Mutex<Option<(String, serde_json::Value)>>>>,
+                    |State(state): State<CapturedHeartbeat>,
                      headers: HeaderMap,
                      Json(body): Json<serde_json::Value>| async move {
                         let auth = headers

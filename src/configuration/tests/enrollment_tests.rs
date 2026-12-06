@@ -3,9 +3,9 @@
 
 use serde_json::{Value, json};
 
-use super::{Terminal, sample_config};
 use super::super::*;
-use crate::test_support::{self as support, Panel, local_config_lock};
+use super::{Terminal, sample_config};
+use crate::test_support::{self as support, Panel, local_config_lock, local_config_lock_blocking};
 
 const ENROLL: &str = "/api/daemon/enroll";
 
@@ -50,7 +50,7 @@ fn dead_url() -> String {
 
 #[tokio::test]
 async fn enrolled_daemons_skip_enrollment() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     let mut config = sample_config(&panel.url, None);
     config.panel.daemon_secret = Some("secret".to_string());
@@ -64,7 +64,7 @@ async fn enrolled_daemons_skip_enrollment() {
 
 #[tokio::test]
 async fn enrollment_stores_the_issued_identity() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
 
@@ -72,14 +72,20 @@ async fn enrollment_stores_the_issued_identity() {
         .await
         .unwrap();
 
-    assert_eq!(configured.panel.daemon_secret.as_deref(), Some("issued-secret"));
+    assert_eq!(
+        configured.panel.daemon_secret.as_deref(),
+        Some("issued-secret")
+    );
     assert_eq!(
         configured.panel.daemon_callback_token.as_deref(),
         Some("issued-callback")
     );
     assert_eq!(configured.panel.node_id, Some(42));
     assert_eq!(configured.panel.configuration_token, None);
-    assert_eq!(configured.daemon.uuid, "11111111-2222-3333-4444-555555555555");
+    assert_eq!(
+        configured.daemon.uuid,
+        "11111111-2222-3333-4444-555555555555"
+    );
     let node = configured.node.unwrap();
     assert_eq!(node.fqdn, "node.skyport.test");
     assert_eq!(node.daemon_port, 2800);
@@ -109,13 +115,16 @@ async fn enrollment_stores_the_issued_identity() {
         "11111111-2222-3333-4444-555555555555",
         "node.skyport.test",
     ] {
-        assert!(persisted.contains(expected), "{expected} missing from {persisted}");
+        assert!(
+            persisted.contains(expected),
+            "{expected} missing from {persisted}"
+        );
     }
 }
 
 #[tokio::test]
 async fn panels_with_another_protocol_are_refused() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION + 1, node(false)));
 
@@ -123,19 +132,26 @@ async fn panels_with_another_protocol_are_refused() {
         .await
         .unwrap_err();
 
-    assert_eq!(error.to_string(), incompatible_panel_message(PROTOCOL_VERSION + 1));
+    assert_eq!(
+        error.to_string(),
+        incompatible_panel_message(PROTOCOL_VERSION + 1)
+    );
     assert!(!local_toml().contains("issued-secret"));
 }
 
 async fn failure(config: DaemonConfig) -> String {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     ensure_configured(config).await.unwrap_err().to_string()
 }
 
 #[tokio::test]
 async fn rejected_enrollments_report_the_panel_message() {
     let panel = Panel::spawn().await;
-    panel.respond(ENROLL, 401, json!({"message": "The enrollment token is invalid."}));
+    panel.respond(
+        ENROLL,
+        401,
+        json!({"message": "The enrollment token is invalid."}),
+    );
 
     assert_eq!(
         failure(sample_config(&panel.url, Some("tok"))).await,
@@ -194,7 +210,7 @@ async fn enrollment_needs_a_terminal_without_bootstrap_values() {
 
 #[tokio::test]
 async fn compatibility_errors_are_fatal_even_interactively() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     let message = incompatible_panel_message(PROTOCOL_VERSION + 7);
     panel.respond(ENROLL, 426, json!({ "message": message }));
@@ -210,7 +226,7 @@ async fn compatibility_errors_are_fatal_even_interactively() {
 
 #[tokio::test]
 async fn interactive_setup_prompts_until_enrollment_succeeds() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
     let dead = dead_url();
@@ -229,9 +245,16 @@ async fn interactive_setup_prompts_until_enrollment_succeeds() {
 
     let configured = ensure_configured(sample_config("", None)).await.unwrap();
 
-    assert!(terminal.remaining().is_empty(), "{:?}", terminal.remaining());
+    assert!(
+        terminal.remaining().is_empty(),
+        "{:?}",
+        terminal.remaining()
+    );
     assert_eq!(configured.panel.url, panel.url);
-    assert_eq!(configured.panel.daemon_secret.as_deref(), Some("issued-secret"));
+    assert_eq!(
+        configured.panel.daemon_secret.as_deref(),
+        Some("issued-secret")
+    );
     let requests = panel.requests_to(ENROLL);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body["token"], "first-token");
@@ -240,7 +263,7 @@ async fn interactive_setup_prompts_until_enrollment_succeeds() {
 
 #[tokio::test]
 async fn interactive_setup_offers_the_configured_panel_url() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
     let terminal = Terminal::attach(&["", "token"]);
@@ -256,10 +279,12 @@ async fn interactive_setup_offers_the_configured_panel_url() {
 
 #[tokio::test]
 async fn interactive_setup_fails_when_input_ends() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let _terminal = Terminal::attach(&["https://panel.skyport.test"]);
 
-    let error = ensure_configured(sample_config("", None)).await.unwrap_err();
+    let error = ensure_configured(sample_config("", None))
+        .await
+        .unwrap_err();
 
     assert_eq!(error.to_string(), "failed to read setup input");
 }
@@ -279,7 +304,7 @@ fn tls_files() -> (tempfile::TempDir, String, String) {
 
 #[tokio::test]
 async fn ssl_nodes_prompt_for_missing_certificates() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(true)));
     let (_files, cert, key) = tls_files();
@@ -294,7 +319,10 @@ async fn ssl_nodes_prompt_for_missing_certificates() {
     assert_eq!(node.tls_cert_path.as_deref(), Some(cert.as_str()));
     assert_eq!(node.tls_key_path.as_deref(), Some(key.as_str()));
     let persisted = local_toml();
-    assert!(persisted.contains(&cert) && persisted.contains(&key), "{persisted}");
+    assert!(
+        persisted.contains(&cert) && persisted.contains(&key),
+        "{persisted}"
+    );
 }
 
 fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
@@ -308,7 +336,7 @@ fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
 
 #[test]
 fn nodes_without_ssl_or_with_certificates_need_nothing() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock_blocking();
 
     let mut config = sample_config("https://panel.skyport.test", None);
     ensure_node_runtime_configuration(&mut config).unwrap();
@@ -328,7 +356,7 @@ fn nodes_without_ssl_or_with_certificates_need_nothing() {
 
 #[test]
 fn missing_certificates_need_a_terminal() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock_blocking();
     let (_files, cert, _key) = tls_files();
 
     for config in [
@@ -340,7 +368,9 @@ fn missing_certificates_need_a_terminal() {
         let mut config = config;
         let error = ensure_node_runtime_configuration(&mut config).unwrap_err();
         assert!(
-            error.to_string().starts_with("daemon requires interactive setup"),
+            error
+                .to_string()
+                .starts_with("daemon requires interactive setup"),
             "{error}"
         );
     }
@@ -348,7 +378,7 @@ fn missing_certificates_need_a_terminal() {
 
 #[tokio::test]
 async fn enrolled_daemons_still_check_their_certificates() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let mut config = ssl_config(None, None);
     config.panel.daemon_secret = Some("secret".to_string());
 
