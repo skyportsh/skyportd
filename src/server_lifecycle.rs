@@ -37,6 +37,13 @@ const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_BOOTS: usize = 4;
 static BOOT_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_BOOTS);
 
+/// Maximum number of running servers being checked and re-attached (docker
+/// inspect, firewall sync, log follower) at the same time. After a daemon
+/// restart every running server needs this at once, which would otherwise
+/// start hundreds of docker and iptables processes together.
+const MAX_CONCURRENT_ATTACHES: usize = 16;
+static ATTACH_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_ATTACHES);
+
 /// Number of past log lines replayed when the daemon attaches to a container
 /// it did not start.
 const ADOPTED_LOG_TAIL_LINES: u32 = 200;
@@ -424,6 +431,12 @@ async fn reconcile_server(
             set_runtime_state(&registry, &config, server.id, "offline", None, None).await?;
         }
         "starting" | "running" => {
+            // Held for the quick checks and the re-attach only, never while
+            // waiting for a startup or booting.
+            let attach_slot = tokio::select! {
+                _ = cancellation.cancelled() => return Ok(()),
+                permit = ATTACH_SLOTS.acquire() => permit.context("attach slots closed")?,
+            };
             if runtime_container_is_running(&server).await? {
                 if is_followed(server.id) {
                     return Ok(());
@@ -432,6 +445,7 @@ async fn reconcile_server(
                 crate::firewall::sync_server_firewall(&server).await;
 
                 if server.status == "starting" {
+                    drop(attach_slot);
                     // The daemon went away while the server was booting:
                     // resume waiting for the startup marker.
                     let container_id = runtime_container_id(server.id).await?.unwrap_or_default();
@@ -446,6 +460,7 @@ async fn reconcile_server(
                     adopt_running_server(&registry, &server, &cancellation);
                 }
             } else {
+                drop(attach_slot);
                 if server.status == "running" {
                     // Nobody asked it to stop: the server process exited.
                     if runtime_container_oom_killed(server.id).await {

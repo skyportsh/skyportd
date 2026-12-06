@@ -84,12 +84,32 @@ pub(super) struct BackupRequest {
     download_url: Option<String>,
 }
 
+/// How many backups (creates and restores) one node runs at once. A schedule
+/// that backs up every server at the same time would otherwise start one
+/// `tar` per server together.
+pub(super) const BACKUP_CONCURRENCY: usize = 3;
+pub(super) static BACKUP_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(BACKUP_CONCURRENCY);
+
+/// What a queued backup job needs once it gets a slot.
+struct BackupJob {
+    state: ApiState,
+    config: DaemonConfig,
+    server: crate::server_registry::ManagedServerRecord,
+    payload: BackupRequest,
+    backup_uuid: String,
+    backups_dir: PathBuf,
+    server_backups_dir: PathBuf,
+    volume_path: PathBuf,
+}
+
 pub(super) async fn handle_backup(
     Path(server_id): Path<u64>,
     State(state): State<ApiState>,
     headers: HeaderMap,
     Json(payload): Json<BackupRequest>,
-) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+) -> std::result::Result<(StatusCode, Json<ApiSuccessResponse>), (StatusCode, Json<ApiErrorResponse>)>
+{
     let config = state.config_rx.borrow().clone();
     authorize_request(&config, &headers)?;
     ensure_compatible_request(&config, &payload.uuid, payload.protocol_version)?;
@@ -109,243 +129,24 @@ pub(super) async fn handle_backup(
         .map_err(|e| internal_error(anyhow::anyhow!("failed to create backups directory: {e}")))?;
 
     match payload.action.as_str() {
-        "create" => {
-            info!(
-                server_id = server.id,
-                backup_id = payload.backup_id,
-                name = %payload.backup_name,
-                "creating backup"
-            );
-
-            let _ = state.server_registry.append_console_message(
-                server.id,
-                "system",
-                &format!("Creating backup '{}'...", payload.backup_name),
-            );
-
-            let backup_path = scoped_backup_path(&backups_dir, server.id, &backup_uuid);
-
-            // Create a tar.gz of the volume (GNU tar stores symlinks as links
-            // and does not follow them).
-            let output = tokio::process::Command::new("tar")
-                .arg("czf")
-                .arg(&backup_path)
-                .arg("-C")
-                .arg(&volume_path)
-                .arg(".")
-                .output()
-                .await
-                .map_err(|e| internal_error(anyhow::anyhow!("failed to create backup: {e}")))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                warn!(server_id = server.id, error = %stderr, "backup creation failed");
-
-                // Notify panel of failure
-                let _ = notify_backup_status(
-                    &config,
-                    server.id,
-                    payload.backup_id,
-                    "failed",
-                    0,
-                    Some(&stderr),
-                )
-                .await;
-
-                return Err(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Backup creation failed: {stderr}"),
-                ));
-            }
-
-            let size = std::fs::metadata(&backup_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-
-            if payload.storage == "s3" {
-                let _ = state.server_registry.append_console_message(
-                    server.id,
-                    "system",
-                    &format!(
-                        "Uploading backup '{}' ({})...",
-                        payload.backup_name,
-                        format_backup_size(size)
-                    ),
-                );
-                let uploaded =
-                    upload_backup_to_s3(&config, server.id, &backup_uuid, &backup_path, size).await;
-                let _ = std::fs::remove_file(&backup_path);
-
-                if let Err(error) = uploaded {
-                    let message = format!("Uploading the backup failed: {error:#}");
-                    warn!(server_id = server.id, %message, "backup upload failed");
-                    let _ = state
-                        .server_registry
-                        .append_console_message(server.id, "system", &message);
-                    let _ = notify_backup_status(
-                        &config,
-                        server.id,
-                        payload.backup_id,
-                        "failed",
-                        0,
-                        Some(&message),
-                    )
-                    .await;
-
-                    return Err(error_response(StatusCode::BAD_GATEWAY, message));
-                }
-            }
-
-            let _ = state.server_registry.append_console_message(
-                server.id,
-                "system",
-                &format!(
-                    "Backup '{}' completed ({})",
-                    payload.backup_name,
-                    format_backup_size(size)
-                ),
-            );
-
-            let _ = notify_backup_status(
-                &config,
-                server.id,
-                payload.backup_id,
-                "completed",
-                size,
-                None,
-            )
-            .await;
-
-            info!(
-                server_id = server.id,
-                backup_id = payload.backup_id,
-                size,
-                "backup created"
-            );
-        }
+        "create" => {}
         "restore" => {
-            info!(
-                server_id = server.id,
-                backup_id = payload.backup_id,
-                "restoring backup"
-            );
-
-            let _ = state.server_registry.append_console_message(
-                server.id,
-                "system",
-                &format!("Restoring backup '{}'...", payload.backup_name),
-            );
-
-            // An S3 backup is downloaded next to the local ones first and
-            // removed again whatever happens to the restore.
-            let mut downloaded = None;
-            let backup_path = if payload.storage == "s3" {
-                let Some(url) = payload.download_url.as_deref() else {
-                    return Err(error_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "An S3 restore needs a download URL.".to_string(),
-                    ));
-                };
-                let destination = server_backups_dir.join(format!(".{backup_uuid}.download"));
-                if let Err(error) = download_backup_archive(url, &destination).await {
-                    let _ = std::fs::remove_file(&destination);
-                    let message = format!("Downloading the backup failed: {error:#}");
-                    let _ = notify_backup_status(
-                        &config,
-                        server.id,
-                        payload.backup_id,
-                        "failed",
-                        0,
-                        Some(&message),
-                    )
-                    .await;
-                    return Err(error_response(StatusCode::BAD_GATEWAY, message));
-                }
-                downloaded = Some(RemoveOnDrop(destination.clone()));
-                destination
-            } else {
-                let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid)
-                else {
-                    return Err(error_response(
-                        StatusCode::NOT_FOUND,
-                        "Backup file not found on this node.".to_string(),
-                    ));
-                };
-                backup_path
-            };
-
-            // The backup is unpacked into a private staging directory while
-            // the bytes written are counted against the disk limit (gzip's
-            // own size field is mod 2^32 and cannot be trusted). Only a
-            // complete restore that fits replaces the volume contents.
-            let disk_limit = server.limits.disk_mib.saturating_mul(1024 * 1024);
-            let restore_result = {
-                let backup_path = backup_path.clone();
-                let volume_path = volume_path.clone();
-
-                tokio::task::spawn_blocking(move || {
-                    restore_backup_archive(&backup_path, &volume_path, disk_limit)
-                })
-                .await
-                .map_err(|e| {
-                    internal_error(anyhow::anyhow!("backup restore was interrupted: {e}"))
-                })?
-            };
-
-            if let Err(error) = restore_result {
-                let quota = error.to_string() == QUOTA_EXCEEDED_MESSAGE;
-                let msg = if quota {
-                    format!(
-                        "Backup exceeds the server disk limit ({}).",
-                        format_backup_size(disk_limit)
-                    )
-                } else {
-                    format!("Restore failed: {error:#}")
-                };
-                warn!(server_id = server.id, %msg, "backup restore failed");
-                let _ = notify_backup_status(
-                    &config,
-                    server.id,
-                    payload.backup_id,
-                    "failed",
-                    0,
-                    Some(&msg),
-                )
-                .await;
-
+            // Refuse what can be checked now; the rest is reported through the
+            // backup status callback.
+            if payload.storage == "s3" && payload.download_url.is_none() {
                 return Err(error_response(
-                    if quota {
-                        StatusCode::UNPROCESSABLE_ENTITY
-                    } else {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    },
-                    if quota {
-                        format!("Backup cannot be restored: {msg}")
-                    } else {
-                        msg
-                    },
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "An S3 restore needs a download URL.".to_string(),
                 ));
             }
-
-            crate::quota::DiskQuota::new(server.id, server.limits.disk_mib, &volume_path)
-                .invalidate();
-            drop(downloaded);
-
-            let _ =
-                notify_backup_status(&config, server.id, payload.backup_id, "completed", 0, None)
-                    .await;
-
-            let _ = state.server_registry.append_console_message(
-                server.id,
-                "system",
-                &format!("Backup '{}' restored successfully.", payload.backup_name),
-            );
-
-            info!(
-                server_id = server.id,
-                backup_id = payload.backup_id,
-                "backup restored"
-            );
+            if payload.storage != "s3"
+                && existing_backup_path(&backups_dir, server.id, &backup_uuid).is_none()
+            {
+                return Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "Backup file not found on this node.".to_string(),
+                ));
+            }
         }
         "delete" => {
             if let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) {
@@ -356,6 +157,7 @@ pub(super) async fn handle_backup(
                 backup_id = payload.backup_id,
                 "backup deleted"
             );
+            return Ok((StatusCode::OK, Json(ApiSuccessResponse { ok: true })));
         }
         _ => {
             return Err(error_response(
@@ -365,7 +167,247 @@ pub(super) async fn handle_backup(
         }
     }
 
-    Ok(Json(ApiSuccessResponse { ok: true }))
+    // Creates and restores can take far longer than the panel waits for a
+    // reply, and a dropped request must not cancel them half way. They run in
+    // their own task and report through `notify_backup_status`.
+    let job = BackupJob {
+        state,
+        config,
+        server,
+        payload,
+        backup_uuid,
+        backups_dir,
+        server_backups_dir,
+        volume_path,
+    };
+    tokio::spawn(run_backup_job(job));
+
+    Ok((StatusCode::ACCEPTED, Json(ApiSuccessResponse { ok: true })))
+}
+
+async fn run_backup_job(job: BackupJob) {
+    let permit = match BACKUP_SLOTS.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = job.state.server_registry.append_console_message(
+                job.server.id,
+                "system",
+                &format!(
+                    "Backup '{}' is queued behind other backups on this node.",
+                    job.payload.backup_name
+                ),
+            );
+            match BACKUP_SLOTS.acquire().await {
+                Ok(permit) => permit,
+                Err(_) => return,
+            }
+        }
+    };
+
+    let result = match job.payload.action.as_str() {
+        "create" => create_backup(&job).await,
+        _ => restore_backup(&job).await,
+    };
+    drop(permit);
+
+    if let Err(message) = result {
+        warn!(
+            server_id = job.server.id,
+            backup_id = job.payload.backup_id,
+            %message,
+            "backup failed"
+        );
+        let _ = job
+            .state
+            .server_registry
+            .append_console_message(job.server.id, "system", &message);
+        let _ = notify_backup_status(
+            &job.config,
+            job.server.id,
+            job.payload.backup_id,
+            "failed",
+            0,
+            Some(&message),
+        )
+        .await;
+    }
+}
+
+/// Archives the volume, uploads it for S3 storage, and reports completion.
+/// An error is the message reported to the panel and the console.
+async fn create_backup(job: &BackupJob) -> std::result::Result<(), String> {
+    let BackupJob {
+        state,
+        config,
+        server,
+        payload,
+        ..
+    } = job;
+    info!(
+        server_id = server.id,
+        backup_id = payload.backup_id,
+        name = %payload.backup_name,
+        "creating backup"
+    );
+    let _ = state.server_registry.append_console_message(
+        server.id,
+        "system",
+        &format!("Creating backup '{}'...", payload.backup_name),
+    );
+
+    let backup_path = scoped_backup_path(&job.backups_dir, server.id, &job.backup_uuid);
+
+    // Create a tar.gz of the volume (GNU tar stores symlinks as links and does
+    // not follow them). `kill_on_drop` stops tar if the daemon shuts down.
+    let output = tokio::process::Command::new("tar")
+        .arg("czf")
+        .arg(&backup_path)
+        .arg("-C")
+        .arg(&job.volume_path)
+        .arg(".")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Backup creation failed: {e}"))?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&backup_path);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("Backup creation failed: {stderr}"));
+    }
+
+    let size = std::fs::metadata(&backup_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    if payload.storage == "s3" {
+        let _ = state.server_registry.append_console_message(
+            server.id,
+            "system",
+            &format!(
+                "Uploading backup '{}' ({})...",
+                payload.backup_name,
+                format_backup_size(size)
+            ),
+        );
+        let uploaded =
+            upload_backup_to_s3(config, server.id, &job.backup_uuid, &backup_path, size).await;
+        let _ = std::fs::remove_file(&backup_path);
+        uploaded.map_err(|error| format!("Uploading the backup failed: {error:#}"))?;
+    }
+
+    let _ = state.server_registry.append_console_message(
+        server.id,
+        "system",
+        &format!(
+            "Backup '{}' completed ({})",
+            payload.backup_name,
+            format_backup_size(size)
+        ),
+    );
+    let _ = notify_backup_status(
+        config,
+        server.id,
+        payload.backup_id,
+        "completed",
+        size,
+        None,
+    )
+    .await;
+    info!(
+        server_id = server.id,
+        backup_id = payload.backup_id,
+        size,
+        "backup created"
+    );
+
+    Ok(())
+}
+
+/// Restores a backup into the volume and reports completion. An error is the
+/// message reported to the panel and the console.
+async fn restore_backup(job: &BackupJob) -> std::result::Result<(), String> {
+    let BackupJob {
+        state,
+        config,
+        server,
+        payload,
+        ..
+    } = job;
+    info!(
+        server_id = server.id,
+        backup_id = payload.backup_id,
+        "restoring backup"
+    );
+    let _ = state.server_registry.append_console_message(
+        server.id,
+        "system",
+        &format!("Restoring backup '{}'...", payload.backup_name),
+    );
+
+    // An S3 backup is downloaded next to the local ones first and removed
+    // again whatever happens to the restore.
+    let mut downloaded = None;
+    let backup_path = if payload.storage == "s3" {
+        let url = payload
+            .download_url
+            .as_deref()
+            .ok_or_else(|| "An S3 restore needs a download URL.".to_string())?;
+        let destination = job
+            .server_backups_dir
+            .join(format!(".{}.download", job.backup_uuid));
+        downloaded = Some(RemoveOnDrop(destination.clone()));
+        download_backup_archive(url, &destination)
+            .await
+            .map_err(|error| format!("Downloading the backup failed: {error:#}"))?;
+        destination
+    } else {
+        existing_backup_path(&job.backups_dir, server.id, &job.backup_uuid)
+            .ok_or_else(|| "Backup file not found on this node.".to_string())?
+    };
+
+    // The backup is unpacked into a private staging directory while the bytes
+    // written are counted against the disk limit (gzip's own size field is mod
+    // 2^32 and cannot be trusted). Only a complete restore that fits replaces
+    // the volume contents.
+    let disk_limit = server.limits.disk_mib.saturating_mul(1024 * 1024);
+    let restore_result = {
+        let backup_path = backup_path.clone();
+        let volume_path = job.volume_path.clone();
+        tokio::task::spawn_blocking(move || {
+            restore_backup_archive(&backup_path, &volume_path, disk_limit)
+        })
+        .await
+        .map_err(|e| format!("Restore failed: the restore was interrupted: {e}"))?
+    };
+
+    if let Err(error) = restore_result {
+        return Err(if error.to_string() == QUOTA_EXCEEDED_MESSAGE {
+            format!(
+                "Backup exceeds the server disk limit ({}).",
+                format_backup_size(disk_limit)
+            )
+        } else {
+            format!("Restore failed: {error:#}")
+        });
+    }
+
+    crate::quota::DiskQuota::new(server.id, server.limits.disk_mib, &job.volume_path).invalidate();
+    drop(downloaded);
+
+    let _ = notify_backup_status(config, server.id, payload.backup_id, "completed", 0, None).await;
+    let _ = state.server_registry.append_console_message(
+        server.id,
+        "system",
+        &format!("Backup '{}' restored successfully.", payload.backup_name),
+    );
+    info!(
+        server_id = server.id,
+        backup_id = payload.backup_id,
+        "backup restored"
+    );
+
+    Ok(())
 }
 
 /// Deletes a temporary file when dropped.
