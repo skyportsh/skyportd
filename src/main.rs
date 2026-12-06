@@ -49,6 +49,13 @@ async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 
     let mut config = DaemonConfig::load()?;
     logging::init(&config.logging, options.log_level_override())?;
+    match raise_open_file_limit() {
+        Ok((before, after)) if after > before => {
+            tracing::info!(before, after, "raised the open file limit");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not raise the open file limit"),
+    }
     if let Err(error) = config::secure_local_config_permissions() {
         tracing::warn!(error = %error, "failed to check daemon config permissions");
     }
@@ -111,8 +118,57 @@ fn print_help() {
     println!("  -h, --help       Show this help message");
 }
 
+/// Raises the soft open-file limit to the hard limit, as Go does for Wings.
+///
+/// Every running server holds a `docker logs --follow` process and its pipes,
+/// so the usual soft limit of 1024 runs out at a few hundred servers. Returns
+/// the soft limit before and after.
+fn raise_open_file_limit() -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes into the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let before = limit.rlim_cur;
+    // macOS refuses a soft limit above OPEN_MAX even when the hard one is unlimited.
+    let target = if cfg!(target_os = "macos") {
+        limit.rlim_max.min(10_240)
+    } else {
+        limit.rlim_max
+    };
+    if target <= limit.rlim_cur {
+        return Ok((before, before));
+    }
+    limit.rlim_cur = target;
+    // SAFETY: setrlimit only reads the struct it is given.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((before, target))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_open_file_limit_is_raised_to_the_hard_limit() {
+        let (before, after) = super::raise_open_file_limit().unwrap();
+        assert!(after >= before);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert_eq!(limit.rlim_cur, after);
+        // A second call has nothing left to raise.
+        assert_eq!(super::raise_open_file_limit().unwrap(), (after, after));
+    }
+
     use super::*;
 
     mod process_tests;
