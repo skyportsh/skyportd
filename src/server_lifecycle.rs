@@ -2140,16 +2140,28 @@ fn directory_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// The image the panel sent wins: it is either the user's choice, which the
+/// panel checks against the cargo, or an admin override, which may name any
+/// image. The cargo's images are only a fallback when the panel sent none.
 fn select_runtime_image(server: &ManagedServerRecord) -> Result<String> {
-    if let Some(image) = &server.docker_image {
-        if server
+    if let Some(image) = server
+        .docker_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+    {
+        if !server
             .cargo
             .docker_images
             .values()
             .any(|value| value == image)
         {
-            return Ok(image.clone());
+            info!(
+                server_id = server.id,
+                image, "using a runtime image the cargo does not list (admin override)"
+            );
         }
+        return Ok(image.to_string());
     }
 
     if let Some(image) = highest_java_runtime_image(&server.cargo.docker_images) {
@@ -2779,6 +2791,32 @@ mod tests {
         server.docker_image = Some("java-17".to_string());
 
         assert_eq!(select_runtime_image(&server).unwrap(), "java-17");
+    }
+
+    #[test]
+    fn select_runtime_image_keeps_an_image_the_cargo_does_not_list() {
+        let mut server = sample_server();
+        server.cargo.docker_images = BTreeMap::from([
+            ("Python 3.11".to_string(), "python_3.11".to_string()),
+            ("Python 3.12".to_string(), "python_3.12".to_string()),
+        ]);
+        server.docker_image = Some("python_3.11_debian".to_string());
+
+        assert_eq!(select_runtime_image(&server).unwrap(), "python_3.11_debian");
+    }
+
+    #[test]
+    fn select_runtime_image_falls_back_to_the_cargo_without_an_image() {
+        let mut server = sample_server();
+        server.cargo.docker_images = BTreeMap::from([
+            ("Java 21".to_string(), "java-21".to_string()),
+            ("Java 17".to_string(), "java-17".to_string()),
+        ]);
+
+        for image in [None, Some(String::new()), Some("  ".to_string())] {
+            server.docker_image = image;
+            assert_eq!(select_runtime_image(&server).unwrap(), "java-21");
+        }
     }
 
     #[test]
