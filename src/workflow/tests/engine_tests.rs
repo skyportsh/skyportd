@@ -952,10 +952,7 @@ async fn evaluate_workflow_emits_completed_and_failed_activity_events() {
     let ok_workflow = ManagedServerWorkflow {
         id: 41,
         name: "Announce startup".to_string(),
-        nodes: vec![
-            trigger("startup", &[]),
-            action("create_backup", &[]),
-        ],
+        nodes: vec![trigger("startup", &[]), action("create_backup", &[])],
     };
     let mut wf_state = state(Some("starting"));
     evaluate_workflow(&config, &registry, &server, &ok_workflow, &mut wf_state)
@@ -972,9 +969,15 @@ async fn evaluate_workflow_emits_completed_and_failed_activity_events() {
         ],
     };
     let mut wf_state_fail = state(Some("starting"));
-    evaluate_workflow(&config, &registry, &server, &bad_workflow, &mut wf_state_fail)
-        .await
-        .unwrap();
+    evaluate_workflow(
+        &config,
+        &registry,
+        &server,
+        &bad_workflow,
+        &mut wf_state_fail,
+    )
+    .await
+    .unwrap();
 
     let events = crate::activity::queued_for(server_id);
     assert_eq!(events.len(), 2);

@@ -2683,7 +2683,10 @@ mod tests {
         let mut s1 = make_session("198.51.100.20", None);
         let user = format!("secret-user@example.com.{server_id}");
         let body = sftp_auth_body(&user, "super-secret-password", s1.peer_ip);
-        assert!(matches!(s1.login(&user, body.clone()).await, Auth::Reject { .. }));
+        assert!(matches!(
+            s1.login(&user, body.clone()).await,
+            Auth::Reject { .. }
+        ));
         assert!(matches!(s1.login(&user, body).await, Auth::Reject { .. }));
 
         // 2. Rate limited (429) from a second IP -> emits with reason "rate_limited".
@@ -2710,17 +2713,26 @@ mod tests {
         assert_eq!(events[0].event, "server:sftp.auth.failed");
         assert_eq!(events[0].user_id, None);
         assert_eq!(events[0].ip.as_deref(), Some("198.51.100.20"));
-        assert_eq!(events[0].metadata, serde_json::json!({ "reason": "invalid_credentials" }));
+        assert_eq!(
+            events[0].metadata,
+            serde_json::json!({ "reason": "invalid_credentials" })
+        );
 
         assert_eq!(events[1].event, "server:sftp.auth.failed");
         assert_eq!(events[1].user_id, None);
         assert_eq!(events[1].ip.as_deref(), Some("198.51.100.21"));
-        assert_eq!(events[1].metadata, serde_json::json!({ "reason": "rate_limited" }));
+        assert_eq!(
+            events[1].metadata,
+            serde_json::json!({ "reason": "rate_limited" })
+        );
 
         assert_eq!(events[2].event, "server:sftp.auth.failed");
         assert_eq!(events[2].user_id, None);
         assert_eq!(events[2].ip.as_deref(), Some("198.51.100.22"));
-        assert_eq!(events[2].metadata, serde_json::json!({ "reason": "permission_denied" }));
+        assert_eq!(
+            events[2].metadata,
+            serde_json::json!({ "reason": "permission_denied" })
+        );
 
         assert_eq!(events[3].event, "server:sftp.auth.success");
         assert_eq!(events[3].user_id, Some(77));

@@ -1262,7 +1262,8 @@ async fn wait_for_startup(
                 if !cancellation.is_cancelled() {
                     if let Some(exit) = inspect_runtime_container_exit(server.id).await {
                         if exit.oom_killed {
-                            let _ = registry.append_console_message(server.id, "system", OOM_MESSAGE);
+                            let _ =
+                                registry.append_console_message(server.id, "system", OOM_MESSAGE);
                         }
                         record_unexpected_exit_activity(server.id, exit);
                     }
@@ -3972,14 +3973,24 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("server:lifecycle.oom", serde_json::json!({ "exit_code": 137 })),
+                (
+                    "server:lifecycle.oom",
+                    serde_json::json!({ "exit_code": 137 })
+                ),
                 (
                     "server:lifecycle.crash",
                     serde_json::json!({ "exit_code": 139, "signal": "SIGSEGV" })
                 ),
-                ("server:lifecycle.crash", serde_json::json!({ "exit_code": 1 })),
+                (
+                    "server:lifecycle.crash",
+                    serde_json::json!({ "exit_code": 1 })
+                ),
             ]
         );
-        assert!(events.iter().all(|event| event.user_id.is_none() && event.ip.is_none()));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.user_id.is_none() && event.ip.is_none())
+        );
     }
 }

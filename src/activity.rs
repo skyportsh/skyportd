@@ -484,7 +484,10 @@ mod tests {
 
     #[test]
     fn truncate_reason_normalizes_whitespace_and_bounds_length() {
-        assert_eq!(truncate_reason("  line one\n\tline two  "), "line one line two");
+        assert_eq!(
+            truncate_reason("  line one\n\tline two  "),
+            "line one line two"
+        );
         let long = "a".repeat(MAX_REASON_CHARS + 50);
         let truncated = truncate_reason(&long);
         assert_eq!(truncated.chars().count(), MAX_REASON_CHARS);

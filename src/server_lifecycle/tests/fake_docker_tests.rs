@@ -1189,7 +1189,10 @@ async fn lifecycle_emits_install_completed_install_failed_crash_and_oom_events()
     fail_server.cargo.install_container = Some("debian:bookworm".to_string());
     f.add(&fail_server);
     let docker_fail = healthy_runtime(fail_server.id, "Done (1s)\\n");
-    docker_fail.on("run", r#"case "$*" in *--rm*) exit 2;; esac; echo container-abc"#);
+    docker_fail.on(
+        "run",
+        r#"case "$*" in *--rm*) exit 2;; esac; echo container-abc"#,
+    );
 
     reconcile_one(
         f.registry.clone(),
@@ -1229,7 +1232,10 @@ async fn lifecycle_emits_install_completed_install_failed_crash_and_oom_events()
     let oom_events = crate::activity::queued_for(oom_server.id);
     assert_eq!(oom_events.len(), 1);
     assert_eq!(oom_events[0].event, "server:lifecycle.oom");
-    assert_eq!(oom_events[0].metadata, serde_json::json!({ "exit_code": 137 }));
+    assert_eq!(
+        oom_events[0].metadata,
+        serde_json::json!({ "exit_code": 137 })
+    );
 
     // 4. Running server unexpectedly exits with SIGSEGV (139) -> server:lifecycle.crash
     let mut crash_server = with_startup_marker(support::server(995_043));
