@@ -126,6 +126,80 @@ fn clear_login_failures(ip: std::net::IpAddr) {
     login_failures().remove(&ip);
 }
 
+/// Cooldown between emitted `server:sftp.auth.failed` activity events for the
+/// same `(server_id, ip)` pair.
+const AUTH_FAILURE_EVENT_COOLDOWN: Duration = Duration::from_secs(60);
+/// Hard bound on tracked `(server_id, ip)` pairs in the auth-failure throttle.
+const MAX_TRACKED_AUTH_FAILURE_KEYS: usize = 10_000;
+
+#[derive(Default)]
+struct AuthFailureThrottle {
+    last_emitted: HashMap<(u64, Option<std::net::IpAddr>), std::time::Instant>,
+}
+
+impl AuthFailureThrottle {
+    fn allow(
+        &mut self,
+        server_id: u64,
+        ip: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (server_id, ip.map(|addr| addr.to_canonical()));
+        if let Some(&previous) = self.last_emitted.get(&key) {
+            if now.saturating_duration_since(previous) < AUTH_FAILURE_EVENT_COOLDOWN {
+                return false;
+            }
+        }
+
+        if self.last_emitted.len() >= MAX_TRACKED_AUTH_FAILURE_KEYS
+            && !self.last_emitted.contains_key(&key)
+        {
+            self.last_emitted.retain(|_, previous| {
+                now.saturating_duration_since(*previous) < AUTH_FAILURE_EVENT_COOLDOWN
+            });
+            if self.last_emitted.len() >= MAX_TRACKED_AUTH_FAILURE_KEYS {
+                self.last_emitted.clear();
+            }
+        }
+
+        self.last_emitted.insert(key, now);
+        true
+    }
+}
+
+static AUTH_FAILURE_THROTTLE: std::sync::LazyLock<std::sync::Mutex<AuthFailureThrottle>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(AuthFailureThrottle::default()));
+
+/// Extracts the trailing numeric server ID from an SFTP username (`email.server_id`).
+fn parse_sftp_server_id(username: &str) -> Option<u64> {
+    let (email, server_id) = username.rsplit_once('.')?;
+    if email.trim().is_empty()
+        || server_id.is_empty()
+        || !server_id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    server_id.parse().ok()
+}
+
+/// Emits a throttled `server:sftp.auth.failed` event without any credentials
+/// or username/email data.
+fn record_sftp_auth_failed(server_id: u64, ip: Option<std::net::IpAddr>, reason: &'static str) {
+    let should_emit = AUTH_FAILURE_THROTTLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .allow(server_id, ip, std::time::Instant::now());
+
+    if should_emit {
+        crate::activity::record(
+            server_id,
+            crate::activity::Actor { user_id: None, ip },
+            "server:sftp.auth.failed",
+            serde_json::json!({ "reason": reason }),
+        );
+    }
+}
+
 const PERMISSION_READ: &str = "file.read";
 const PERMISSION_CREATE: &str = "file.create";
 const PERMISSION_UPDATE: &str = "file.update";
@@ -162,8 +236,8 @@ impl SshServer for SftpServerInstance {
             permissions: SftpPermissions::default(),
             session_slot: None,
             open_channels: HashSet::new(),
-            handles: Arc::new(Mutex::new(HashMap::new())),
-            next_handle_id: Arc::new(Mutex::new(0u64)),
+            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_handle_id: Arc::new(tokio::sync::Mutex::new(0u64)),
             channel_buffers: HashMap::new(),
             closed_channels: HashSet::new(),
             #[cfg(test)]
@@ -262,17 +336,25 @@ impl SftpSession {
             .peer_ip
             .filter(|ip| login_blocked(*ip, std::time::Instant::now()))
         {
+            if let Some(server_id) = parse_sftp_server_id(user) {
+                record_sftp_auth_failed(server_id, self.peer_ip, "rate_limited");
+            }
             warn!(user = user, peer = %ip, "SFTP auth refused: too many failed logins");
             return reject;
         }
 
         let auth = match authenticate_sftp_request(&self.config, &body).await {
             Ok(auth) => auth,
-            Err(error) => {
+            Err(auth_error) => {
                 if let Some(ip) = self.peer_ip {
                     record_login_failure(ip, std::time::Instant::now());
                 }
-                warn!(user = user, error = %error, "SFTP auth rejected");
+                if let (Some(server_id), Some(reason)) =
+                    (parse_sftp_server_id(user), auth_error.reason)
+                {
+                    record_sftp_auth_failed(server_id, self.peer_ip, reason);
+                }
+                warn!(user = user, error = %auth_error.error, "SFTP auth rejected");
                 return reject;
             }
         };
@@ -287,11 +369,13 @@ impl SftpSession {
         let server = match self.load_server(auth.server_id).await {
             Ok(server) => server,
             Err(error) => {
+                record_sftp_auth_failed(auth.server_id, self.peer_ip, "permission_denied");
                 warn!(server_id = auth.server_id, error = %error, "SFTP session rejected");
                 return reject;
             }
         };
         let Some(slot) = SessionSlot::acquire(auth.server_id) else {
+            record_sftp_auth_failed(auth.server_id, self.peer_ip, "rate_limited");
             warn!(
                 server_id = auth.server_id,
                 "SFTP session rejected: too many concurrent sessions"
@@ -304,6 +388,7 @@ impl SftpSession {
         self.user_id = Some(auth.user_id);
         self.apply_server_settings(server.as_ref());
         self.permissions = SftpPermissions(auth.permissions);
+        self.record_activity("server:sftp.auth.success", serde_json::json!({}));
         Auth::Accept
     }
 
@@ -537,6 +622,12 @@ fn permission_denied() -> std::io::Error {
     )
 }
 
+#[derive(Debug)]
+struct SftpAuthError {
+    reason: Option<&'static str>,
+    error: anyhow::Error,
+}
+
 /// Asks the panel to authenticate an SFTP login. Any non-2xx response is a
 /// failure; the panel's message is deliberately not interpreted.
 #[cfg(test)]
@@ -546,19 +637,25 @@ async fn authenticate_sftp(
     password: &str,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Result<SftpAuthResponse> {
-    authenticate_sftp_request(config, &sftp_auth_body(username, password, remote_ip)).await
+    authenticate_sftp_request(config, &sftp_auth_body(username, password, remote_ip))
+        .await
+        .map_err(|err| err.error)
 }
 
 async fn authenticate_sftp_request(
     config: &DaemonConfig,
     body: &serde_json::Value,
-) -> Result<SftpAuthResponse> {
+) -> std::result::Result<SftpAuthResponse, SftpAuthError> {
     let panel_url = config.panel.url.trim_end_matches('/');
     let daemon_secret = config
         .panel
         .daemon_secret
         .as_deref()
-        .context("missing daemon secret")?;
+        .context("missing daemon secret")
+        .map_err(|error| SftpAuthError {
+            reason: None,
+            error,
+        })?;
 
     let client = crate::http::client();
     let response = client
@@ -568,16 +665,35 @@ async fn authenticate_sftp_request(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .context("failed to reach panel for SFTP auth")?;
+        .context("failed to reach panel for SFTP auth")
+        .map_err(|error| SftpAuthError {
+            reason: None,
+            error,
+        })?;
 
-    if !response.status().is_success() {
-        bail!("authentication failed");
+    let status = response.status();
+    if !status.is_success() {
+        let reason = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Some("rate_limited")
+        } else if status.is_client_error() {
+            Some("invalid_credentials")
+        } else {
+            None
+        };
+        return Err(SftpAuthError {
+            reason,
+            error: anyhow::anyhow!("authentication failed"),
+        });
     }
 
     response
         .json::<SftpAuthResponse>()
         .await
         .context("invalid auth response from panel")
+        .map_err(|error| SftpAuthError {
+            reason: None,
+            error,
+        })
 }
 
 fn sftp_auth_body(
@@ -1294,6 +1410,9 @@ impl Handler for SftpSession {
         public_key: &ssh_key::PublicKey,
     ) -> std::result::Result<Auth, Self::Error> {
         let Ok(encoded) = public_key.to_openssh() else {
+            if let Some(server_id) = parse_sftp_server_id(user) {
+                record_sftp_auth_failed(server_id, self.peer_ip, "invalid_credentials");
+            }
             return Ok(Auth::Reject {
                 proceed_with_methods: None,
             });
@@ -2468,5 +2587,152 @@ mod tests {
             Some(SSH_FX_FAILURE)
         );
         assert_eq!(fs::metadata(temp.path().join("new.bin")).unwrap().len(), 60);
+    }
+
+    #[test]
+    fn parse_sftp_server_id_extracts_trailing_numeric_id() {
+        assert_eq!(parse_sftp_server_id("user@example.com.42"), Some(42));
+        assert_eq!(parse_sftp_server_id("a.b@c.d.7"), Some(7));
+        assert_eq!(parse_sftp_server_id("nodot"), None);
+        assert_eq!(parse_sftp_server_id(".42"), None);
+        assert_eq!(parse_sftp_server_id("user@example.com."), None);
+        assert_eq!(parse_sftp_server_id("user@example.com.abc"), None);
+    }
+
+    #[test]
+    fn auth_failure_throttle_limits_per_server_and_ip_and_bounds_memory() {
+        let mut throttle = AuthFailureThrottle::default();
+        let start = std::time::Instant::now();
+        let ip1: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let ip2: std::net::IpAddr = "203.0.113.11".parse().unwrap();
+
+        // First failure allowed; repeat within 60s for same (server, ip) is suppressed.
+        assert!(throttle.allow(100, Some(ip1), start));
+        assert!(!throttle.allow(100, Some(ip1), start + Duration::from_secs(30)));
+
+        // Different IP or different server is allowed independently.
+        assert!(throttle.allow(100, Some(ip2), start + Duration::from_secs(10)));
+        assert!(throttle.allow(101, Some(ip1), start + Duration::from_secs(10)));
+
+        // After the 60s cooldown, same (server, ip) is allowed again.
+        assert!(throttle.allow(100, Some(ip1), start + AUTH_FAILURE_EVENT_COOLDOWN));
+
+        // Bounded map: inserting beyond MAX_TRACKED_AUTH_FAILURE_KEYS never grows unbounded.
+        for i in 0..(MAX_TRACKED_AUTH_FAILURE_KEYS as u64 + 5) {
+            assert!(throttle.allow(10_000 + i, Some(ip1), start));
+        }
+        assert!(throttle.last_emitted.len() <= MAX_TRACKED_AUTH_FAILURE_KEYS);
+    }
+
+    #[tokio::test]
+    async fn sftp_login_emits_auth_success_and_throttled_auth_failed_without_secrets() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+
+        let status_to_return = Arc::new(std::sync::Mutex::new(StatusCode::FORBIDDEN));
+        let server_id = 995_030u64;
+        let app = Router::new().route(
+            "/api/daemon/sftp/auth",
+            post({
+                let status_to_return = status_to_return.clone();
+                move || {
+                    let status = *status_to_return.lock().unwrap();
+                    async move {
+                        if status == StatusCode::OK {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "server_id": server_id,
+                                    "user_id": 77,
+                                    "permissions": ["*"]
+                                })),
+                            )
+                        } else {
+                            (
+                                status,
+                                Json(serde_json::json!({ "message": "Invalid credentials." })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let config = auth_config(format!("http://{addr}"));
+        let make_session = |ip: &str, registry: Option<ServerRegistry>| SftpSession {
+            config: config.clone(),
+            registry,
+            denylist: Denylist::default(),
+            quota: None,
+            peer_ip: Some(ip.parse().unwrap()),
+            server_id: None,
+            user_id: None,
+            permissions: SftpPermissions::default(),
+            session_slot: None,
+            open_channels: HashSet::new(),
+            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_handle_id: Arc::new(tokio::sync::Mutex::new(0u64)),
+            channel_buffers: HashMap::new(),
+            closed_channels: HashSet::new(),
+            test_volume_root: None,
+        };
+
+        // 1. Invalid credentials (403) -> emits once; second attempt from same IP is throttled.
+        let mut s1 = make_session("198.51.100.20", None);
+        let user = format!("secret-user@example.com.{server_id}");
+        let body = sftp_auth_body(&user, "super-secret-password", s1.peer_ip);
+        assert!(matches!(s1.login(&user, body.clone()).await, Auth::Reject { .. }));
+        assert!(matches!(s1.login(&user, body).await, Auth::Reject { .. }));
+
+        // 2. Rate limited (429) from a second IP -> emits with reason "rate_limited".
+        *status_to_return.lock().unwrap() = StatusCode::TOO_MANY_REQUESTS;
+        let mut s2 = make_session("198.51.100.21", None);
+        let body2 = sftp_auth_body(&user, "super-secret-password", s2.peer_ip);
+        assert!(matches!(s2.login(&user, body2).await, Auth::Reject { .. }));
+
+        // 3. Panel accepts (200) but server is not managed by this daemon -> "permission_denied".
+        *status_to_return.lock().unwrap() = StatusCode::OK;
+        let (_dir, empty_registry) = crate::test_support::registry();
+        let mut s3 = make_session("198.51.100.22", Some(empty_registry));
+        let body3 = sftp_auth_body(&user, "correct-password", s3.peer_ip);
+        assert!(matches!(s3.login(&user, body3).await, Auth::Reject { .. }));
+
+        // 4. Successful login -> emits server:sftp.auth.success with user_id + ip.
+        let mut s4 = make_session("198.51.100.23", None);
+        let body4 = sftp_auth_body(&user, "correct-password", s4.peer_ip);
+        assert!(matches!(s4.login(&user, body4).await, Auth::Accept));
+
+        let events = crate::activity::queued_for(server_id);
+        assert_eq!(events.len(), 4);
+
+        assert_eq!(events[0].event, "server:sftp.auth.failed");
+        assert_eq!(events[0].user_id, None);
+        assert_eq!(events[0].ip.as_deref(), Some("198.51.100.20"));
+        assert_eq!(events[0].metadata, serde_json::json!({ "reason": "invalid_credentials" }));
+
+        assert_eq!(events[1].event, "server:sftp.auth.failed");
+        assert_eq!(events[1].user_id, None);
+        assert_eq!(events[1].ip.as_deref(), Some("198.51.100.21"));
+        assert_eq!(events[1].metadata, serde_json::json!({ "reason": "rate_limited" }));
+
+        assert_eq!(events[2].event, "server:sftp.auth.failed");
+        assert_eq!(events[2].user_id, None);
+        assert_eq!(events[2].ip.as_deref(), Some("198.51.100.22"));
+        assert_eq!(events[2].metadata, serde_json::json!({ "reason": "permission_denied" }));
+
+        assert_eq!(events[3].event, "server:sftp.auth.success");
+        assert_eq!(events[3].user_id, Some(77));
+        assert_eq!(events[3].ip.as_deref(), Some("198.51.100.23"));
+        assert_eq!(events[3].metadata, serde_json::json!({}));
+
+        // Verify no raw password or email leaked into any event metadata.
+        for event in &events {
+            let serialized = event.metadata.to_string();
+            assert!(!serialized.contains("secret-user"));
+            assert!(!serialized.contains("super-secret-password"));
+            assert!(!serialized.contains("correct-password"));
+        }
     }
 }

@@ -421,7 +421,21 @@ async fn reconcile_server(
     match server.status.as_str() {
         "transferring" | "offline" | "install_failed" => return Ok(()),
         "pending" | "installing" => {
-            provision_and_install(&registry, &mut server, &config, &cancellation).await?;
+            if let Err(error) =
+                provision_and_install(&registry, &mut server, &config, &cancellation).await
+            {
+                if server.status != "offline" && !is_transient_docker_error(&error) {
+                    crate::activity::record(
+                        server.id,
+                        crate::activity::Actor::default(),
+                        "server:lifecycle.install.failed",
+                        serde_json::json!({
+                            "reason": crate::activity::truncate_reason(&error.to_string()),
+                        }),
+                    );
+                }
+                return Err(error);
+            }
         }
         "starting" | "running" | "restarting" if server.suspended => {
             // Suspended by an administrator: keep it down, whatever started it.
@@ -463,8 +477,11 @@ async fn reconcile_server(
                 drop(attach_slot);
                 if server.status == "running" {
                     // Nobody asked it to stop: the server process exited.
-                    if runtime_container_oom_killed(server.id).await {
-                        registry.append_console_message(server.id, "system", OOM_MESSAGE)?;
+                    if let Some(exit) = inspect_runtime_container_exit(server.id).await {
+                        if exit.oom_killed {
+                            registry.append_console_message(server.id, "system", OOM_MESSAGE)?;
+                        }
+                        record_unexpected_exit_activity(server.id, exit);
                     }
                     match record_crash(server.id, Instant::now()) {
                         CrashResponse::Restart => {
@@ -523,19 +540,91 @@ async fn reconcile_server(
 
 const OOM_MESSAGE: &str = "The server ran out of memory and was stopped by the kernel. Raise its memory limit if this keeps happening.";
 
-/// Whether the kernel's out-of-memory killer ended the runtime container.
-/// Unknown (no container, Docker error) counts as no.
-async fn runtime_container_oom_killed(server_id: u64) -> bool {
-    docker_command()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContainerExitState {
+    oom_killed: bool,
+    exit_code: Option<i64>,
+}
+
+/// Inspects the runtime container's OOM status and exit code.
+/// Returns `None` if the container cannot be inspected.
+async fn inspect_runtime_container_exit(server_id: u64) -> Option<ContainerExitState> {
+    let output = docker_command()
         .arg("inspect")
         .arg("--format")
-        .arg("{{.State.OOMKilled}}")
+        .arg("{{.State.OOMKilled}} {{.State.ExitCode}}")
         .arg(runtime_container_name(server_id))
         .docker_output()
         .await
-        .is_ok_and(|output| {
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-        })
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    parse_container_exit_state(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_container_exit_state(stdout: &str) -> Option<ContainerExitState> {
+    let mut parts = stdout.split_whitespace();
+    let oom_killed = match parts.next()? {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    let exit_code = parts.next().and_then(|value| value.parse::<i64>().ok());
+    Some(ContainerExitState {
+        oom_killed,
+        exit_code,
+    })
+}
+
+fn exit_code_signal(exit_code: i64) -> Option<&'static str> {
+    match exit_code {
+        129 => Some("SIGHUP"),
+        130 => Some("SIGINT"),
+        131 => Some("SIGQUIT"),
+        132 => Some("SIGILL"),
+        134 => Some("SIGABRT"),
+        135 => Some("SIGBUS"),
+        136 => Some("SIGFPE"),
+        137 => Some("SIGKILL"),
+        139 => Some("SIGSEGV"),
+        141 => Some("SIGPIPE"),
+        142 => Some("SIGALRM"),
+        143 => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+/// Emits `server:lifecycle.oom` or `server:lifecycle.crash` for an unexpected
+/// container exit. Clean exits (`exit_code == 0` without OOM) are skipped.
+fn record_unexpected_exit_activity(server_id: u64, exit: ContainerExitState) {
+    if exit.oom_killed {
+        let mut metadata = serde_json::json!({});
+        if let Some(code) = exit.exit_code {
+            metadata["exit_code"] = serde_json::json!(code);
+        }
+        crate::activity::record(
+            server_id,
+            crate::activity::Actor::default(),
+            "server:lifecycle.oom",
+            metadata,
+        );
+    } else if let Some(code) = exit.exit_code {
+        if code != 0 {
+            let mut metadata = serde_json::json!({ "exit_code": code });
+            if let Some(signal) = exit_code_signal(code) {
+                metadata["signal"] = serde_json::json!(signal);
+            }
+            crate::activity::record(
+                server_id,
+                crate::activity::Actor::default(),
+                "server:lifecycle.crash",
+                metadata,
+            );
+        }
+    }
 }
 
 const SUSPENDED_MESSAGE: &str = "This server is suspended, so it was stopped.";
@@ -648,6 +737,12 @@ async fn provision_and_install(
         )?;
         set_runtime_state(registry, config, server.id, "offline", None, None).await?;
         server.status = "offline".to_string();
+        crate::activity::record(
+            server.id,
+            crate::activity::Actor::default(),
+            "server:lifecycle.install.completed",
+            serde_json::json!({}),
+        );
 
         return boot_server(registry, server, config, cancellation).await;
     }
@@ -807,6 +902,12 @@ async fn provision_and_install(
     )?;
     set_runtime_state(registry, config, server.id, "offline", None, None).await?;
     server.status = "offline".to_string();
+    crate::activity::record(
+        server.id,
+        crate::activity::Actor::default(),
+        "server:lifecycle.install.completed",
+        serde_json::json!({}),
+    );
 
     match boot_server(registry, server, config, cancellation).await {
         Ok(()) => Ok(()),
@@ -1108,6 +1209,18 @@ async fn wait_for_startup(
 
                         if !runtime_container_is_running(server).await? {
                             let _ = child.wait().await;
+                            if !cancellation.is_cancelled() {
+                                if let Some(exit) = inspect_runtime_container_exit(server.id).await {
+                                    if exit.oom_killed {
+                                        let _ = registry.append_console_message(
+                                            server.id,
+                                            "system",
+                                            OOM_MESSAGE,
+                                        );
+                                    }
+                                    record_unexpected_exit_activity(server.id, exit);
+                                }
+                            }
                             crate::firewall::cleanup_server_firewall(server.id).await;
                             let message = "Server exited before startup completed.";
                             registry.append_console_message(server.id, "system", message)?;
@@ -1146,6 +1259,14 @@ async fn wait_for_startup(
         if !stdout_open && !stderr_open {
             if !runtime_container_is_running(server).await? {
                 let _ = child.wait().await;
+                if !cancellation.is_cancelled() {
+                    if let Some(exit) = inspect_runtime_container_exit(server.id).await {
+                        if exit.oom_killed {
+                            let _ = registry.append_console_message(server.id, "system", OOM_MESSAGE);
+                        }
+                        record_unexpected_exit_activity(server.id, exit);
+                    }
+                }
                 crate::firewall::cleanup_server_firewall(server.id).await;
                 let message = "Server exited before startup completed.";
                 registry.append_console_message(server.id, "system", message)?;
@@ -3774,5 +3895,91 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parse_container_exit_state_handles_oom_and_exit_codes() {
+        assert_eq!(
+            parse_container_exit_state("true 137\n"),
+            Some(ContainerExitState {
+                oom_killed: true,
+                exit_code: Some(137),
+            })
+        );
+        assert_eq!(
+            parse_container_exit_state("false 1\n"),
+            Some(ContainerExitState {
+                oom_killed: false,
+                exit_code: Some(1),
+            })
+        );
+        assert_eq!(
+            parse_container_exit_state("false\n"),
+            Some(ContainerExitState {
+                oom_killed: false,
+                exit_code: None,
+            })
+        );
+        assert_eq!(parse_container_exit_state(""), None);
+        assert_eq!(parse_container_exit_state("garbage 1"), None);
+    }
+
+    #[test]
+    fn record_unexpected_exit_activity_emits_oom_and_crash_and_skips_clean_exit() {
+        let server_id = 995_001;
+        record_unexpected_exit_activity(
+            server_id,
+            ContainerExitState {
+                oom_killed: true,
+                exit_code: Some(137),
+            },
+        );
+        record_unexpected_exit_activity(
+            server_id,
+            ContainerExitState {
+                oom_killed: false,
+                exit_code: Some(139),
+            },
+        );
+        record_unexpected_exit_activity(
+            server_id,
+            ContainerExitState {
+                oom_killed: false,
+                exit_code: Some(1),
+            },
+        );
+        // Clean exit (0) and unknown exit code without OOM must not emit.
+        record_unexpected_exit_activity(
+            server_id,
+            ContainerExitState {
+                oom_killed: false,
+                exit_code: Some(0),
+            },
+        );
+        record_unexpected_exit_activity(
+            server_id,
+            ContainerExitState {
+                oom_killed: false,
+                exit_code: None,
+            },
+        );
+
+        let events = crate::activity::queued_for(server_id);
+        let summary: Vec<(&str, serde_json::Value)> = events
+            .iter()
+            .map(|event| (event.event.as_str(), event.metadata.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("server:lifecycle.oom", serde_json::json!({ "exit_code": 137 })),
+                (
+                    "server:lifecycle.crash",
+                    serde_json::json!({ "exit_code": 139, "signal": "SIGSEGV" })
+                ),
+                ("server:lifecycle.crash", serde_json::json!({ "exit_code": 1 })),
+            ]
+        );
+        assert!(events.iter().all(|event| event.user_id.is_none() && event.ip.is_none()));
     }
 }

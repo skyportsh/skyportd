@@ -407,3 +407,71 @@ fn backup_sizes_are_human_readable() {
     assert_eq!(format_backup_size(1024 * 1024 * 1024), "1.0 GB");
     assert_eq!(format_backup_size(5 * 1024 * 1024 * 1024), "5.0 GB");
 }
+
+#[tokio::test]
+async fn backup_activity_events_are_emitted_for_completed_restored_and_failed() {
+    let api = Api::start().await;
+    let (server, volume) = api.add_server(995_020);
+    let uuid = "6f1c1f0e-0000-4000-8000-000000009520";
+    std::fs::write(volume.join("data.txt"), "hello").unwrap();
+
+    // 1. Successful create -> server:backup.completed
+    run_backup(&api, server.id, "create", uuid).await;
+    let expected_size = std::fs::metadata(backup_file(server.id, uuid))
+        .unwrap()
+        .len();
+
+    // 2. Successful restore -> server:backup.restored
+    run_backup(&api, server.id, "restore", uuid).await;
+
+    // 3. Corrupt archive restore -> server:backup.restore-failed
+    std::fs::write(backup_file(server.id, uuid), b"not a valid gzip archive").unwrap();
+    let report = run_backup(&api, server.id, "restore", uuid).await;
+    assert_eq!(report["backup_status"], "failed");
+
+    // 4. Missing volume create -> server:backup.failed
+    std::fs::remove_dir_all(&volume).unwrap();
+    let fail_uuid = "6f1c1f0e-0000-4000-8000-000000009521";
+    let report = run_backup(&api, server.id, "create", fail_uuid).await;
+    assert_eq!(report["backup_status"], "failed");
+
+    let events = crate::activity::queued_for(server.id);
+    assert_eq!(events.len(), 4);
+
+    assert_eq!(events[0].event, "server:backup.completed");
+    assert_eq!(
+        events[0].metadata,
+        json!({
+            "backup_uuid": uuid,
+            "name": "nightly",
+            "bytes": expected_size,
+        })
+    );
+
+    assert_eq!(events[1].event, "server:backup.restored");
+    assert_eq!(
+        events[1].metadata,
+        json!({
+            "backup_uuid": uuid,
+            "name": "nightly",
+        })
+    );
+
+    assert_eq!(events[2].event, "server:backup.restore-failed");
+    assert_eq!(events[2].metadata["backup_uuid"], uuid);
+    assert_eq!(events[2].metadata["name"], "nightly");
+    assert!(
+        events[2].metadata["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    assert_eq!(events[3].event, "server:backup.failed");
+    assert_eq!(events[3].metadata["backup_uuid"], fail_uuid);
+    assert_eq!(events[3].metadata["name"], "nightly");
+    assert!(
+        events[3].metadata["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
+}

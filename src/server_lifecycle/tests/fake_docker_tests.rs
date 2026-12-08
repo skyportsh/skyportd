@@ -1156,3 +1156,104 @@ async fn stderr_written_after_stdout_closes_is_still_logged() {
     let log = std::fs::read_to_string(volume.join("install.log")).unwrap();
     assert!(log.contains("[install] fatal: checksum mismatch"), "{log}");
 }
+
+#[tokio::test]
+async fn lifecycle_emits_install_completed_install_failed_crash_and_oom_events() {
+    let f = fixture().await;
+
+    // 1. Successful install -> server:lifecycle.install.completed
+    let mut ok_server = with_startup_marker(support::server(995_040));
+    ok_server.status = "pending".to_string();
+    ok_server.cargo.install_script = Some("echo ok".to_string());
+    ok_server.cargo.install_container = Some("debian:bookworm".to_string());
+    f.add(&ok_server);
+    let _docker_ok = healthy_runtime(ok_server.id, "Done (1s)\\n");
+
+    reconcile_one(
+        f.registry.clone(),
+        ok_server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    let ok_events = crate::activity::queued_for(ok_server.id);
+    assert_eq!(ok_events.len(), 1);
+    assert_eq!(ok_events[0].event, "server:lifecycle.install.completed");
+    assert_eq!(ok_events[0].metadata, serde_json::json!({}));
+
+    // 2. Failed install -> server:lifecycle.install.failed
+    let mut fail_server = with_startup_marker(support::server(995_041));
+    fail_server.status = "pending".to_string();
+    fail_server.cargo.install_script = Some("exit 2".to_string());
+    fail_server.cargo.install_container = Some("debian:bookworm".to_string());
+    f.add(&fail_server);
+    let docker_fail = healthy_runtime(fail_server.id, "Done (1s)\\n");
+    docker_fail.on("run", r#"case "$*" in *--rm*) exit 2;; esac; echo container-abc"#);
+
+    reconcile_one(
+        f.registry.clone(),
+        fail_server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    let fail_events = crate::activity::queued_for(fail_server.id);
+    assert_eq!(fail_events.len(), 1);
+    assert_eq!(fail_events[0].event, "server:lifecycle.install.failed");
+    assert!(
+        fail_events[0].metadata["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("exit code 2"))
+    );
+
+    // 3. Running server unexpectedly exits with OOM -> server:lifecycle.oom
+    let mut oom_server = with_startup_marker(support::server(995_042));
+    oom_server.status = "running".to_string();
+    f.add(&oom_server);
+    let docker_oom = healthy_runtime(oom_server.id, "Done (1s)\\n");
+    docker_oom.on(
+        "inspect",
+        r#"case "$*" in *OOMKilled*) echo 'true 137';; *.Id*) echo container-abc;; *) echo false;; esac"#,
+    );
+
+    reconcile_one(
+        f.registry.clone(),
+        oom_server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    let oom_events = crate::activity::queued_for(oom_server.id);
+    assert_eq!(oom_events.len(), 1);
+    assert_eq!(oom_events[0].event, "server:lifecycle.oom");
+    assert_eq!(oom_events[0].metadata, serde_json::json!({ "exit_code": 137 }));
+
+    // 4. Running server unexpectedly exits with SIGSEGV (139) -> server:lifecycle.crash
+    let mut crash_server = with_startup_marker(support::server(995_043));
+    crash_server.status = "running".to_string();
+    f.add(&crash_server);
+    let docker_crash = healthy_runtime(crash_server.id, "Done (1s)\\n");
+    docker_crash.on(
+        "inspect",
+        r#"case "$*" in *OOMKilled*) echo 'false 139';; *.Id*) echo container-abc;; *) echo false;; esac"#,
+    );
+
+    reconcile_one(
+        f.registry.clone(),
+        crash_server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+
+    let crash_events = crate::activity::queued_for(crash_server.id);
+    assert_eq!(crash_events.len(), 1);
+    assert_eq!(crash_events[0].event, "server:lifecycle.crash");
+    assert_eq!(
+        crash_events[0].metadata,
+        serde_json::json!({ "exit_code": 139, "signal": "SIGSEGV" })
+    );
+}

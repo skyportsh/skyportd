@@ -204,9 +204,11 @@ async fn run_backup_job(job: BackupJob) {
         }
     };
 
-    let result = match job.payload.action.as_str() {
-        "create" => create_backup(&job).await,
-        _ => restore_backup(&job).await,
+    let is_create = job.payload.action == "create";
+    let result = if is_create {
+        create_backup(&job).await
+    } else {
+        restore_backup(&job).await
     };
     drop(permit);
 
@@ -230,6 +232,24 @@ async fn run_backup_job(job: BackupJob) {
             Some(&message),
         )
         .await;
+        let event = if is_create {
+            "server:backup.failed"
+        } else {
+            "server:backup.restore-failed"
+        };
+        let mut metadata = serde_json::json!({
+            "backup_uuid": job.backup_uuid,
+            "reason": crate::activity::truncate_reason(&message),
+        });
+        if !job.payload.backup_name.is_empty() {
+            metadata["name"] = serde_json::Value::String(job.payload.backup_name.clone());
+        }
+        crate::activity::record(
+            job.server.id,
+            crate::activity::Actor::default(),
+            event,
+            metadata,
+        );
     }
 }
 
@@ -314,6 +334,19 @@ async fn create_backup(job: &BackupJob) -> std::result::Result<(), String> {
         None,
     )
     .await;
+    let mut metadata = serde_json::json!({
+        "backup_uuid": job.backup_uuid,
+        "bytes": size,
+    });
+    if !payload.backup_name.is_empty() {
+        metadata["name"] = serde_json::Value::String(payload.backup_name.clone());
+    }
+    crate::activity::record(
+        server.id,
+        crate::activity::Actor::default(),
+        "server:backup.completed",
+        metadata,
+    );
     info!(
         server_id = server.id,
         backup_id = payload.backup_id,
@@ -396,6 +429,18 @@ async fn restore_backup(job: &BackupJob) -> std::result::Result<(), String> {
     drop(downloaded);
 
     let _ = notify_backup_status(config, server.id, payload.backup_id, "completed", 0, None).await;
+    let mut metadata = serde_json::json!({
+        "backup_uuid": job.backup_uuid,
+    });
+    if !payload.backup_name.is_empty() {
+        metadata["name"] = serde_json::Value::String(payload.backup_name.clone());
+    }
+    crate::activity::record(
+        server.id,
+        crate::activity::Actor::default(),
+        "server:backup.restored",
+        metadata,
+    );
     let _ = state.server_registry.append_console_message(
         server.id,
         "system",

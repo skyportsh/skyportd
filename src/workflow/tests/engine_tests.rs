@@ -939,3 +939,62 @@ fn addresses_next_to_reserved_ranges_are_public() {
         assert!(!is_public_ip(ip.parse().unwrap()), "{ip} was allowed");
     }
 }
+
+#[tokio::test]
+async fn evaluate_workflow_emits_completed_and_failed_activity_events() {
+    let (_dir, registry) = support::registry();
+    let config = support::config("http://127.0.0.1:9");
+    let server_id = 995_010;
+    let server = server_with_status(server_id, "running");
+    registry.upsert_server(&server).unwrap();
+
+    // A workflow whose action succeeds (`create_backup`) emits `server:workflow.completed`.
+    let ok_workflow = ManagedServerWorkflow {
+        id: 41,
+        name: "Announce startup".to_string(),
+        nodes: vec![
+            trigger("startup", &[]),
+            action("create_backup", &[]),
+        ],
+    };
+    let mut wf_state = state(Some("starting"));
+    evaluate_workflow(&config, &registry, &server, &ok_workflow, &mut wf_state)
+        .await
+        .unwrap();
+
+    // A workflow whose action fails (`webhook` to private address) emits `server:workflow.failed`.
+    let bad_workflow = ManagedServerWorkflow {
+        id: 42,
+        name: "Broken step".to_string(),
+        nodes: vec![
+            trigger("startup", &[]),
+            action("webhook", &[("url", "http://127.0.0.1:9")]),
+        ],
+    };
+    let mut wf_state_fail = state(Some("starting"));
+    evaluate_workflow(&config, &registry, &server, &bad_workflow, &mut wf_state_fail)
+        .await
+        .unwrap();
+
+    let events = crate::activity::queued_for(server_id);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event, "server:workflow.completed");
+    assert_eq!(events[0].user_id, None);
+    assert_eq!(
+        events[0].metadata,
+        json!({
+            "workflow_id": 41,
+            "workflow_name": "Announce startup",
+        })
+    );
+
+    assert_eq!(events[1].event, "server:workflow.failed");
+    assert_eq!(events[1].user_id, None);
+    assert_eq!(events[1].metadata["workflow_id"], 42);
+    assert_eq!(events[1].metadata["workflow_name"], "Broken step");
+    assert!(
+        events[1].metadata["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
+}

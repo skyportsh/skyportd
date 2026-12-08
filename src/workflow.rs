@@ -450,9 +450,35 @@ async fn evaluate_workflow(
                     workflow.name, action.kind
                 ),
             );
-            break;
+            let mut metadata = serde_json::json!({
+                "workflow_id": workflow.id,
+                "reason": crate::activity::truncate_reason(&format!("{}: {error}", action.kind)),
+            });
+            if !workflow.name.is_empty() {
+                metadata["workflow_name"] = serde_json::Value::String(workflow.name.clone());
+            }
+            crate::activity::record(
+                server.id,
+                crate::activity::Actor::default(),
+                "server:workflow.failed",
+                metadata,
+            );
+            return Ok(());
         }
     }
+
+    let mut metadata = serde_json::json!({
+        "workflow_id": workflow.id,
+    });
+    if !workflow.name.is_empty() {
+        metadata["workflow_name"] = serde_json::Value::String(workflow.name.clone());
+    }
+    crate::activity::record(
+        server.id,
+        crate::activity::Actor::default(),
+        "server:workflow.completed",
+        metadata,
+    );
 
     Ok(())
 }

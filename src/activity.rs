@@ -48,6 +48,26 @@ pub struct ActivityQueue {
 
 static QUEUE: LazyLock<ActivityQueue> = LazyLock::new(ActivityQueue::default);
 
+/// Maximum length of a short `reason` string attached to failure activity events.
+const MAX_REASON_CHARS: usize = 256;
+
+/// Collapses whitespace/newlines and bounds a failure reason string so activity
+/// metadata stays concise and single-line.
+pub fn truncate_reason(reason: &str) -> String {
+    let normalized: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let truncated: String = chars.by_ref().take(MAX_REASON_CHARS).collect();
+    if chars.next().is_some() {
+        let head: String = truncated
+            .chars()
+            .take(MAX_REASON_CHARS.saturating_sub(3))
+            .collect();
+        format!("{head}...")
+    } else {
+        truncated
+    }
+}
+
 /// Queues an event for the panel.
 pub fn record(server_id: u64, actor: Actor, event: &str, metadata: Value) {
     QUEUE.push(ActivityEvent {
@@ -460,5 +480,14 @@ mod tests {
             "http://127.0.0.1:8000",
             &[]
         ));
+    }
+
+    #[test]
+    fn truncate_reason_normalizes_whitespace_and_bounds_length() {
+        assert_eq!(truncate_reason("  line one\n\tline two  "), "line one line two");
+        let long = "a".repeat(MAX_REASON_CHARS + 50);
+        let truncated = truncate_reason(&long);
+        assert_eq!(truncated.chars().count(), MAX_REASON_CHARS);
+        assert!(truncated.ends_with("..."));
     }
 }
