@@ -109,6 +109,10 @@ struct ServerPowerRequest {
     panel_version: String,
     protocol_version: u32,
     signal: PowerSignal,
+    /// Only used by `reinstall`: keeps existing server files and re-runs the
+    /// install script instead of wiping the volume.
+    #[serde(default)]
+    keep_files: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1876,12 +1880,17 @@ async fn power_server(
         ));
     }
 
-    apply_power_signal(&state.server_registry, &server, payload.signal)
-        .await
-        .map_err(|error| match error.downcast_ref::<PowerRefusal>() {
-            Some(refusal) => error_response(StatusCode::CONFLICT, refusal.0.to_string()),
-            None => internal_error(error),
-        })?;
+    apply_power_signal_with_options(
+        &state.server_registry,
+        &server,
+        payload.signal,
+        payload.keep_files,
+    )
+    .await
+    .map_err(|error| match error.downcast_ref::<PowerRefusal>() {
+        Some(refusal) => error_response(StatusCode::CONFLICT, refusal.0.to_string()),
+        None => internal_error(error),
+    })?;
 
     server = load_managed_server(&state.server_registry, &config, server_id)?;
     info!(server_id = server.id, status = %server.status, "power action processed");
@@ -2316,6 +2325,15 @@ pub(super) async fn apply_power_signal(
     server: &ManagedServerRecord,
     signal: PowerSignal,
 ) -> Result<()> {
+    apply_power_signal_with_options(registry, server, signal, false).await
+}
+
+pub(super) async fn apply_power_signal_with_options(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    signal: PowerSignal,
+    keep_files: bool,
+) -> Result<()> {
     if server.status == "transferring" || has_active_transfer(server.id) {
         bail!("Power actions are disabled while a server transfer is in progress.");
     }
@@ -2445,7 +2463,7 @@ pub(super) async fn apply_power_signal(
             kill_server(registry, server).await?;
         }
         PowerSignal::Reinstall => {
-            start_reinstall(registry, server).await?;
+            start_reinstall(registry, server, keep_files).await?;
         }
     }
 
@@ -2471,10 +2489,15 @@ const REINSTALLING_REFUSAL: &str = "The server is being reinstalled. Try again i
 pub(crate) const SUSPENDED_REFUSAL: &str = "This server is suspended and cannot be started.";
 
 /// Stops whatever the daemon is doing with the server (an install, a boot),
-/// then, in the background, stops the server gracefully, clears its files and
-/// hands it to the lifecycle worker to install again. The server is held for
-/// the reinstall meanwhile, so neither the worker nor power actions touch it.
-async fn start_reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+/// then, in the background, stops the server gracefully, optionally clears its
+/// files and hands it to the lifecycle worker to install again. The server is
+/// held for the reinstall meanwhile, so neither the worker nor power actions
+/// touch it.
+async fn start_reinstall(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    keep_files: bool,
+) -> Result<()> {
     use crate::server_lifecycle::{
         IN_FLIGHT_CANCEL_TIMEOUT, ServerWork, cancel_server_work, claim_server,
     };
@@ -2489,16 +2512,17 @@ async fn start_reinstall(registry: &ServerRegistry, server: &ManagedServerRecord
     else {
         return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
     };
-    registry.append_console_message(
-        server.id,
-        "system",
-        "Reinstall requested. Stopping the server and clearing its files...",
-    )?;
+    let start_message = if keep_files {
+        "Reinstall requested (keeping files). Stopping the server and re-running the installer..."
+    } else {
+        "Reinstall requested. Stopping the server and clearing its files..."
+    };
+    registry.append_console_message(server.id, "system", start_message)?;
 
     let registry = registry.clone();
     let server = server.clone();
     tokio::spawn(async move {
-        let result = reinstall(&registry, &server).await;
+        let result = reinstall(&registry, &server, keep_files).await;
         if let Err(error) = &result {
             warn!(server_id = server.id, error = %error, "reinstall failed");
             let message = format!("Reinstall failed: {error:#}");
@@ -2511,7 +2535,11 @@ async fn start_reinstall(registry: &ServerRegistry, server: &ManagedServerRecord
     Ok(())
 }
 
-async fn reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+async fn reinstall(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    keep_files: bool,
+) -> Result<()> {
     if container_is_running(server.id).await.unwrap_or(false) {
         // Give the server its stop command first so it can save; a server
         // that will not stop is removed below anyway.
@@ -2525,13 +2553,16 @@ async fn reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> R
     }
     remove_runtime_and_install_containers(server.id).await?;
     crate::firewall::cleanup_server_firewall(server.id).await;
-    clear_server_volume(server).await?;
+    if !keep_files {
+        clear_server_volume(server).await?;
+    }
     registry.set_server_runtime(server.id, "pending", None, None)?;
-    registry.append_console_message(
-        server.id,
-        "system",
-        "Existing files were cleared. The server will now be installed again.",
-    )?;
+    let done_message = if keep_files {
+        "Existing files were kept. The installer will now run again."
+    } else {
+        "Existing files were cleared. The server will now be installed again."
+    };
+    registry.append_console_message(server.id, "system", done_message)?;
 
     Ok(())
 }
