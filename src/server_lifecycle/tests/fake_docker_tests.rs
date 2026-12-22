@@ -245,6 +245,7 @@ async fn install_output_is_logged_and_failures_mark_the_install_failed() {
     let install = docker.calls_starting("run --rm").pop().unwrap();
     for part in [
         "--name skyport-install-200011",
+        "--pull=always",
         "--privileged",
         "--entrypoint bash",
         "-e VERSION=1.21",

@@ -785,6 +785,7 @@ async fn provision_and_install(
     command
         .arg("run")
         .arg("--rm")
+        .arg("--pull=always")
         .arg("--name")
         .arg(install_container_name(server.id));
 
@@ -811,7 +812,7 @@ async fn provision_and_install(
     }
 
     command.arg(install_image).arg("-c").arg(&install_script);
-    // `docker run` pulls a missing install image with this login.
+    // Refresh cached installer tags as well as missing images with this login.
     let _registry_auth =
         crate::docker::apply_registry_auth(&mut command, &config.docker.registries, install_image)?;
 
@@ -1828,8 +1829,17 @@ fn runtime_container_run_args(
     }
 
     if server.limits.cpu_limit > 0 {
-        args.push("--cpus".to_string());
-        args.push(format!("{:.2}", server.limits.cpu_limit as f64 / 100.0));
+        // NanoCPUs (--cpus) rejects limits above the host CPU count. CFS quota
+        // preserves the percentage limit while allowing oversubscribed plans.
+        args.push("--cpu-period=100000".to_string());
+        args.push(format!(
+            "--cpu-quota={}",
+            server
+                .limits
+                .cpu_limit
+                .saturating_mul(1000)
+                .min(i64::MAX as u64)
+        ));
     }
 
     if is_valid_cpuset(&server.limits.cpu_pinning) {
@@ -3148,6 +3158,34 @@ mod tests {
     }
 
     #[test]
+    fn runtime_cpu_quota_supports_oversubscribed_limits() {
+        let mut server = sample_server();
+        let docker = crate::config::DockerSection::default();
+        for (limit, quota) in [
+            (1, 1000),
+            (100, 100000),
+            (250, 250000),
+            (u64::MAX, i64::MAX as u64),
+        ] {
+            server.limits.cpu_limit = limit;
+            let args =
+                runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+            let image = args.iter().position(|arg| arg == "image").unwrap();
+            for flag in [
+                "--cpu-period=100000".to_string(),
+                format!("--cpu-quota={quota}"),
+            ] {
+                assert!(args.iter().position(|arg| arg == &flag).unwrap() < image);
+            }
+            assert!(!args.iter().any(|arg| arg == "--cpus"));
+        }
+
+        server.limits.cpu_limit = 0;
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        assert!(!args.iter().any(|arg| arg.starts_with("--cpu-")));
+    }
+
+    #[test]
     fn cpu_pinning_and_io_weight_become_docker_flags() {
         let mut server = sample_server();
         let docker = crate::config::DockerSection::default();
@@ -3590,6 +3628,7 @@ mod tests {
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: None,
                 daemon_secret: None,
                 daemon_callback_token: None,
@@ -3753,6 +3792,7 @@ mod tests {
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: None,
                 daemon_secret: None,
                 daemon_callback_token: None,

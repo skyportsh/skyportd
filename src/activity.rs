@@ -297,7 +297,11 @@ fn mask_matches(network: u128, ip: u128, prefix: u8, bits: u32) -> bool {
 /// own origin and those in `allowed_origins` may; `*` allows any. Requests
 /// without an `Origin` header don't come from a browser page and are left to
 /// token authentication.
-pub fn origin_allowed(origin: Option<&str>, panel_url: &str, allowed_origins: &[String]) -> bool {
+pub fn origin_allowed<'a>(
+    origin: Option<&str>,
+    panel_url: &str,
+    allowed_origins: impl IntoIterator<Item = &'a String>,
+) -> bool {
     let Some(origin) = origin else {
         return true;
     };
@@ -307,7 +311,7 @@ pub fn origin_allowed(origin: Option<&str>, panel_url: &str, allowed_origins: &[
         .map(|url| url.origin().ascii_serialization());
 
     panel_origin.as_deref() == Some(origin)
-        || allowed_origins.iter().any(|allowed| {
+        || allowed_origins.into_iter().any(|allowed| {
             let allowed = allowed.trim().trim_end_matches('/');
             allowed == "*" || allowed.eq_ignore_ascii_case(origin)
         })

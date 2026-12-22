@@ -13,6 +13,8 @@ trusted_proxies = []
 
 [panel]
 url = "http://127.0.0.1:8000"
+# Extra browser origins allowed to open console websockets (in addition to `url` and `[daemon].allowed_origins`).
+allowed_origins = []
 configuration_token = ""
 
 [logging]

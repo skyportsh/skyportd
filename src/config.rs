@@ -192,6 +192,10 @@ pub struct DaemonSection {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PanelSection {
     pub url: String,
+    /// Extra browser origins allowed to open console websockets, in addition
+    /// to `url` and `[daemon].allowed_origins`. `*` allows any origin.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
     pub configuration_token: Option<String>,
     pub daemon_secret: Option<String>,
     pub daemon_callback_token: Option<String>,
@@ -973,6 +977,20 @@ mod tests {
         assert!(tuned.tmpfs_args().is_empty());
         assert_eq!(tuned.pids_limit_arg(), "--pids-limit=64");
         assert_eq!(tuned.timezone(), "Europe/London");
+    }
+
+    #[test]
+    fn panel_allowed_origins_defaults_empty_and_deserializes_from_toml() {
+        let panel = r#"url = "https://panel.example.com""#;
+        let default_cfg: PanelSection = toml::from_str(panel).unwrap();
+        assert!(default_cfg.allowed_origins.is_empty());
+
+        let custom = format!(
+            r#"{panel}
+allowed_origins = ["https://console.example.com"]"#
+        );
+        let custom_cfg: PanelSection = toml::from_str(&custom).unwrap();
+        assert_eq!(custom_cfg.allowed_origins, ["https://console.example.com"]);
     }
 
     #[test]

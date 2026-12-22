@@ -126,6 +126,96 @@ fn assert_message(result: &(HttpStatus, Value), status: HttpStatus, needle: &str
 }
 
 #[tokio::test]
+async fn node_stats_routes_require_authorization_and_identity() {
+    let api = Api::start().await;
+    for path in ["/api/system/stats", "/api/stat"] {
+        let url = format!("{}{}", api.url, Api::with_query(path, ""));
+        assert_eq!(
+            api.client.get(&url).send().await.unwrap().status(),
+            HttpStatus::UNAUTHORIZED
+        );
+        assert_eq!(
+            api.client
+                .get(&url)
+                .bearer_auth("wrong")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            HttpStatus::UNAUTHORIZED
+        );
+        assert_eq!(
+            api.request(Method::GET, path)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            HttpStatus::BAD_REQUEST
+        );
+        for query in [
+            format!("uuid={DAEMON_UUID}&panel_version=test&protocol_version=999"),
+            format!("uuid=wrong&panel_version=test&protocol_version={PROTOCOL_VERSION}"),
+        ] {
+            assert_eq!(
+                api.request(Method::GET, &format!("{path}?{query}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                HttpStatus::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn node_stats_returns_host_measurements_on_both_routes() {
+    let api = Api::start().await;
+    for path in ["/api/system/stats", "/api/stat"] {
+        let (status, body) = api.get(path, "").await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        let stats = &body["stats"];
+        assert_eq!(stats.as_object().unwrap().len(), 4);
+        assert!(stats["cpu"]["threads"].as_u64().unwrap() > 0);
+        assert!((0.0..=100.0).contains(&stats["cpu"]["used"].as_f64().unwrap()));
+        assert!(stats["cpu"]["model"].is_string());
+        for section in ["memory", "disk"] {
+            let total = stats[section]["total"].as_u64().unwrap();
+            assert!(total > 0);
+            assert!(stats[section]["used"].as_u64().unwrap() <= total);
+            assert!(stats[section]["available"].as_u64().unwrap() <= total);
+        }
+        assert!(stats["memory"]["used_process"].as_u64().unwrap() > 0);
+        for (section, fields) in [
+            (
+                "disk",
+                &["read", "reading_rate", "written", "writing_rate"][..],
+            ),
+            (
+                "network",
+                &[
+                    "received",
+                    "received_packets",
+                    "receiving_rate",
+                    "received_packets_rate",
+                    "sent",
+                    "sent_packets",
+                    "sending_rate",
+                    "sending_packets_rate",
+                ][..],
+            ),
+        ] {
+            for field in fields {
+                assert!(stats[section][field].as_f64().unwrap() >= 0.0);
+            }
+        }
+        let serialized = body.to_string();
+        assert!(!serialized.contains(CALLBACK_TOKEN));
+        assert!(!serialized.contains(DAEMON_UUID));
+    }
+}
+
+#[tokio::test]
 async fn requests_need_the_callback_token_and_a_matching_identity() {
     let api = Api::start().await;
     api.add_server(100_001);

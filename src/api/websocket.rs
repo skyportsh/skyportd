@@ -39,7 +39,12 @@ pub(super) async fn server_ws(
         .headers
         .get(axum::http::header::ORIGIN)
         .map(|value| value.to_str().unwrap_or("\u{0}"));
-    if !crate::activity::origin_allowed(origin, &config.panel.url, &config.daemon.allowed_origins) {
+    let allowed = config
+        .panel
+        .allowed_origins
+        .iter()
+        .chain(&config.daemon.allowed_origins);
+    if !crate::activity::origin_allowed(origin, &config.panel.url, allowed) {
         debug!(server_id, origin = ?origin, "websocket refused: origin not allowed");
         return (
             axum::http::StatusCode::FORBIDDEN,
@@ -1042,6 +1047,7 @@ mod tests {
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: None,
                 daemon_secret: None,
                 daemon_callback_token: Some("ws-secret".to_string()),
@@ -1401,5 +1407,55 @@ mod tests {
         );
 
         let _ = socket.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn panel_allowed_origins_permits_external_dashboard_websocket_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = test_server_record();
+        registry.upsert_server(&server).unwrap();
+
+        let mut config = test_ws_config(server.node_id);
+        config.panel.url = "https://panel.example.com".to_string();
+        config.daemon.allowed_origins = vec!["https://legacy.example.com".to_string()];
+        config.panel.allowed_origins = vec!["https://console.example.com/".to_string()];
+        let address = spawn_ws_router(&registry, &config).await;
+
+        let ws_url = format!(
+            "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={}",
+            server.id,
+            config.daemon.uuid,
+            crate::configuration::PROTOCOL_VERSION
+        );
+
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let request = |origin: &str| {
+            let mut request = ws_url.as_str().into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("Origin", origin.parse().unwrap());
+            request
+        };
+        for origin in [
+            "https://console.example.com",
+            "https://panel.example.com",
+            "https://legacy.example.com",
+        ] {
+            let (mut socket, _) = tokio_tungstenite::connect_async(request(origin))
+                .await
+                .unwrap();
+            let _ = socket.close(None).await;
+        }
+        let err = tokio_tungstenite::connect_async(request("https://evil.example.com"))
+            .await
+            .unwrap_err();
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+            }
+            other => panic!("expected HTTP 403 rejection, got {other:?}"),
+        }
     }
 }

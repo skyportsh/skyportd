@@ -175,6 +175,7 @@ async fn daemon_restart_does_not_restart_running_servers() {
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),
+            allowed_origins: Vec::new(),
             configuration_token: None,
             daemon_secret: None,
             daemon_callback_token: None,
@@ -283,6 +284,7 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),
+            allowed_origins: Vec::new(),
             configuration_token: None,
             daemon_secret: None,
             daemon_callback_token: None,

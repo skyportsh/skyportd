@@ -211,6 +211,7 @@ pub fn config(panel_url: &str) -> DaemonConfig {
         },
         panel: PanelSection {
             url: panel_url.to_string(),
+            allowed_origins: Vec::new(),
             configuration_token: None,
             daemon_secret: Some(DAEMON_SECRET.to_string()),
             daemon_callback_token: Some(CALLBACK_TOKEN.to_string()),

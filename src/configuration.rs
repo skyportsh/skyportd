@@ -655,6 +655,7 @@ mod tests {
             },
             panel: PanelSection {
                 url: url.to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: token.map(str::to_string),
                 daemon_secret: None,
                 daemon_callback_token: None,

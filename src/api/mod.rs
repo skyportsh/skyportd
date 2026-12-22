@@ -1,5 +1,6 @@
 mod backups;
 mod filesystem;
+mod stats;
 mod transfers;
 mod websocket;
 
@@ -597,6 +598,8 @@ async fn require_bearer_auth(
 
 fn build_router(state: ApiState) -> Router {
     let authenticated_routes = Router::new()
+        .route("/api/system/stats", get(stats::system_stats))
+        .route("/api/stat", get(stats::system_stats))
         .route("/api/daemon/configuration/sync", post(sync_configuration))
         .route("/api/daemon/servers/sync", post(sync_server))
         .route("/api/daemon/servers/{server_id}", delete(delete_server))
@@ -3116,6 +3119,7 @@ mod tests {
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: None,
                 daemon_secret: None,
                 daemon_callback_token: Some("ws-secret".to_string()),

@@ -3306,6 +3306,7 @@ mod tests {
             },
             panel: PanelSection {
                 url: panel_url.to_string(),
+                allowed_origins: Vec::new(),
                 configuration_token: None,
                 daemon_secret: Some("panel-daemon-secret".to_string()),
                 daemon_callback_token: Some(format!("callback-token-{node_id}")),
