@@ -614,6 +614,10 @@ fn build_router(state: ApiState) -> Router {
             get(read_server_file).put(write_server_file),
         )
         .route(
+            "/api/daemon/servers/{server_id}/files/download",
+            get(download_server_file),
+        )
+        .route(
             "/api/daemon/servers/{server_id}/files/directories",
             post(create_server_directory),
         )
@@ -1271,6 +1275,46 @@ async fn read_server_file(
         .map_err(filesystem_error)?;
 
     Ok(Json(file))
+}
+
+async fn download_server_file(
+    Path(server_id): Path<u64>,
+    Query(query): Query<ServerFilesystemQuery>,
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> std::result::Result<Response, (StatusCode, Json<ApiErrorResponse>)> {
+    use tokio::io::AsyncReadExt;
+    use tokio_util::io::ReaderStream;
+
+    let config = state.config_rx.borrow().clone();
+    authorize_request(&config, &headers)?;
+    ensure_compatible_request(&config, &query.uuid, query.protocol_version)?;
+    let server = load_managed_server(&state.server_registry, &config, server_id)?;
+    let (file, stat, _) = tokio::task::spawn_blocking(move || {
+        open_file_for_read(
+            &Volume::for_server(&server)?,
+            &query.path.unwrap_or_default(),
+        )
+    })
+    .await
+    .context("failed to join file download task")
+    .map_err(internal_error)?
+    .map_err(filesystem_error)?;
+
+    // Keep the checked descriptor and stop at its original length even for a growing log.
+    let file = tokio::fs::File::from_std(file).take(stat.size);
+    let body = axum::body::Body::from_stream(ReaderStream::with_capacity(file, 64 * 1024));
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CONTENT_LENGTH, HeaderValue::from(stat.size)),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn write_server_file(

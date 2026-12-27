@@ -192,10 +192,11 @@ pub(super) fn read_text_file(
     read_text_file_in(&Volume::for_server(server)?, requested_path)
 }
 
-pub(super) fn read_text_file_in(
+/// The editor and raw downloads must apply the same path and denylist checks.
+pub(super) fn open_file_for_read(
     volume: &Volume,
     requested_path: &str,
-) -> Result<FileContentsPayload> {
+) -> Result<(fs::File, EntryStat, String)> {
     let normalized_path = normalize_relative_path(requested_path)?;
 
     if normalized_path.is_empty() {
@@ -208,7 +209,14 @@ pub(super) fn read_text_file_in(
         .open_file(&name, OpenMode::read())
         .map_err(|_| anyhow::anyhow!("The requested path is not a file."))?;
     let stat = volume_fs::fd_stat(&file)?;
+    Ok((file, stat, normalized_path))
+}
 
+pub(super) fn read_text_file_in(
+    volume: &Volume,
+    requested_path: &str,
+) -> Result<FileContentsPayload> {
+    let (file, stat, normalized_path) = open_file_for_read(volume, requested_path)?;
     if stat.size > MAX_EDITOR_READ_BYTES {
         bail!("This file is too large to open in the editor.");
     }

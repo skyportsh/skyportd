@@ -559,6 +559,75 @@ async fn files_can_be_managed_over_http() {
 }
 
 #[tokio::test]
+async fn file_downloads_stream_binary_files_beyond_the_editor_limit() {
+    let api = Api::start().await;
+    let (_, volume) = api.add_server(100_022);
+    let path = "/api/daemon/servers/100022/files/download";
+    let bytes = [0, 0xff, 0x80, 1].repeat(300_000);
+    std::fs::create_dir(volume.join("nested")).unwrap();
+    std::fs::write(volume.join("nested/a + b.zip"), &bytes).unwrap();
+    std::fs::write(volume.join("empty"), []).unwrap();
+
+    for (name, expected) in [("nested/a + b.zip", bytes.as_slice()), ("empty", &[][..])] {
+        let response = api
+            .request(Method::GET, &Api::with_query(path, ""))
+            .query(&[("path", name)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), HttpStatus::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        assert_eq!(response.content_length(), Some(expected.len() as u64));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn file_downloads_require_authorization_and_a_permitted_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let api = Api::start().await;
+    let mut server = support::server(100_023);
+    server.cargo.file_denylist = vec!["secret".to_string()];
+    let (_, volume) = api.add(server);
+    let path = "/api/daemon/servers/100023/files/download";
+    let url = format!("{}{}", api.url, Api::with_query(path, "&path=public"));
+    std::fs::write(volume.join("public"), "visible").unwrap();
+    std::fs::write(volume.join("secret"), "hidden").unwrap();
+    std::fs::create_dir(volume.join("dir")).unwrap();
+    symlink(volume.join("secret"), volume.join("direct")).unwrap();
+    symlink(&volume, volume.join("parent")).unwrap();
+    symlink("missing", volume.join("dangling")).unwrap();
+    symlink("../secret", volume.join("dir/relative")).unwrap();
+
+    assert_eq!(
+        api.client.get(url).send().await.unwrap().status(),
+        HttpStatus::UNAUTHORIZED
+    );
+    assert_message(
+        &api.get(path, "&path=./secret").await,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "denylist",
+    );
+    for name in [
+        "",
+        "dir",
+        "missing",
+        "../public",
+        "direct",
+        "parent/secret",
+        "dangling",
+        "dir/relative",
+    ] {
+        let result = api.get(path, &format!("&path={name}")).await;
+        assert_eq!(result.0, HttpStatus::UNPROCESSABLE_ENTITY, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn uploads_stream_into_place_and_respect_overwrite_and_the_quota() {
     let api = Api::start().await;
     let mut server = support::server(100_031);
