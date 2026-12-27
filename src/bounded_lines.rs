@@ -112,7 +112,9 @@ mod tests {
         let mut lines = BoundedLines::with_max(input, max);
         let mut out = Vec::new();
 
-        loop {
+        // Cap iterations so a mutant returning Ok(Some(_)) forever fails
+        // instead of growing `out` until the runner is OOM-killed.
+        for _ in 0..16 {
             let line = lines.next_line().await;
             let done = matches!(line, Ok(None));
             out.push(line);
@@ -121,6 +123,8 @@ mod tests {
                 return out;
             }
         }
+
+        panic!("BoundedLines::next_line did not reach EOF within 16 lines");
     }
 
     fn ok(lines: Vec<io::Result<Option<String>>>) -> Vec<Option<String>> {
